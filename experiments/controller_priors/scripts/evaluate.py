@@ -175,7 +175,7 @@ def _rollout(
     obs = env.get_observations()
     init_digest = digest_tensor(obs["policy"])
     acc = init_accumulators(task, env, n)
-    dt_control = (1.0 / float(env.agent_hz)) if hasattr(env, "agent_hz") else float(env.dt)
+    dt_control = env.control_dt
     first_steps = torch.zeros(n, device=env.device, dtype=torch.long)
     first_terminal = torch.zeros(n, device=env.device, dtype=torch.bool)
     perturb_sq = torch.zeros((), device=env.device, dtype=torch.float64)
@@ -209,24 +209,29 @@ def _rollout(
             else:
                 mean = actor(obs)
                 action = mean if deterministic else actor(obs, stochastic_output=True)
-            if not deterministic and mean is not None:
-                if method in ("residual_ppo", "frozen_bc_residual_ppo"):
-                    lim = env.residual_limit.to(action.dtype)
-                    if getattr(env, "residual_squash", "tanh") == "identity":
-                        delta = lim * (action - mean)
-                    else:
-                        delta = lim * (torch.tanh(action) - torch.tanh(mean))
-                else:
-                    delta = action - mean
-                perturb_sq += (delta**2).sum().to(torch.float64)
-                perturb_count += float(n * delta.shape[-1])
-            pre_obs = obs
+            # Policy buffers and randomized parameters can be overwritten by step().
+            pre_obs = obs["policy"].clone()
+            fuel_per_unit = None
+            if task in ("docking", "rendezvous"):
+                fuel_per_unit = env.f_max * dt_control / (env.isp * env.g0)
+            delta_base = None
+            if not deterministic and isinstance(env, DeltaActionVecEnv):
+                delta_base = env.prev_action.clone()
             obs, _, term, trunc, extras = env.step(action)
-            applied = getattr(
-                env,
-                "last_applied",
-                action.clamp(float(env.clip_actions) * -1.0, float(env.clip_actions)),
-            )
+            applied = getattr(env, "last_applied", None)
+            if applied is None:
+                applied = action.clamp(-env.clip_actions, env.clip_actions)
+            if not deterministic and mean is not None:
+                if isinstance(env, ResidualVecEnv):
+                    reference = env.applied_for_last_step(mean)
+                elif delta_base is not None:
+                    ref = delta_base + mean.clamp(-1, 1) * env.delta_scale
+                    reference = ref.clamp(-env.action_bound, env.action_bound)
+                else:
+                    reference = mean.clamp(-env.clip_actions, env.clip_actions)
+                delta = (applied - reference).masked_fill(~active[:, None], 0)
+                perturb_sq += delta.double().square().sum()
+                perturb_count += active.sum() * delta.shape[-1]
             nominal = getattr(env, "last_nominal", None)
             residual = getattr(env, "last_residual", None)
             done = (term | trunc) & active
@@ -239,7 +244,9 @@ def _rollout(
                 task,
                 env,
                 acc,
-                obs=pre_obs["policy"],
+                obs=pre_obs,
+                post_obs=obs["policy"],
+                fuel_per_unit=fuel_per_unit,
                 applied_action=applied,
                 nominal_action=nominal,
                 active=active,
@@ -249,7 +256,7 @@ def _rollout(
             )
             # dump first-episode trajectories for the selected replicas
             if dump_ids:
-                d_obs[t] = pre_obs["policy"][dump_index]
+                d_obs[t] = pre_obs[dump_index]
                 d_applied[t] = applied[dump_index]
                 if nominal is not None:
                     if d_nominal is None:
@@ -270,7 +277,7 @@ def _rollout(
                 d_done[t] = done[dump_index]
             cohort.update(env)
             new = cohort.seen & ~pre_seen
-            first_steps[new] = t + 1
+            first_steps.masked_fill_(new, t + 1)
             first_terminal |= new
             t += 1
             # Coarse completion check: seen.all() is the only host sync.

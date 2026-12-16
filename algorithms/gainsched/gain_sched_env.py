@@ -113,6 +113,12 @@ class GainSchedulingVecEnv:
         self.num_envs = n
         self.param_names = list(controller.TUNABLE_PARAMS.keys())
         self.num_actions = len(self.param_names)
+        from environments.common.spaces import Box
+
+        width = env.get_observations()["policy"].shape[-1]
+        self.num_obs = width + (self.num_actions if observe_gains else 0)
+        self.observation_space = Box(-float("inf"), float("inf"), (self.num_obs,), device=d)
+        self.action_space = Box(-1.0, 1.0, (self.num_actions,), device=d)
         lows = torch.tensor(
             [controller.TUNABLE_PARAMS[k]["low"] for k in self.param_names],
             device=d,
@@ -280,7 +286,8 @@ class GainSchedulingVecEnv:
         nominal = nominal.to(torch.float32)
         if not torch.isfinite(nominal).all():
             raise ValueError("controller produced a non-finite action after gain scheduling")
-        obs, rew, term, trunc, extras = self.env.step(nominal)
+        self.last_applied = nominal.clamp(-1.0, 1.0)
+        obs, rew, term, trunc, extras = self.env.step(self.last_applied)
         done = term | trunc
         # The env's ``terminal_observations`` hold the PRE-reset observation;
         # off-policy consumers bootstrap the critic from it, so it must carry
@@ -292,11 +299,11 @@ class GainSchedulingVecEnv:
                 ng = self._normalized_gains().to(terms["policy"].dtype)
                 out = terms.clone() if hasattr(terms, "clone") else dict(terms)
                 out["policy"] = torch.cat((terms["policy"], ng), dim=-1)
-                extras["terminal_observations"] = out
+                extras = {**extras, "terminal_observations": out}
         # actual-action bookkeeping for the OLD episode, then reset the new one
         observe = getattr(self.controller, "observe_applied_action", None)
         if callable(observe):
-            observe(nominal)
+            observe(self.last_applied)
         self.controller.reset_idx(done)
         # each finished replica snaps its gains back to nominal for the new
         # episode; still-running replicas keep their schedule.

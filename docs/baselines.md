@@ -1,3 +1,5 @@
+> **Historical record.** These settings and results predate version 0.2. See the [current protocol](verified.md) for the dynamics, scoring, seeds and commands.
+
 # Classical Baseline Results
 
 **English** · [简体中文](baselines.zh-CN.md)

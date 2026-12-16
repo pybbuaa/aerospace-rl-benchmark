@@ -439,7 +439,7 @@ def save_expert_dataset(dataset, path, *, max_mb=None):
 
 
 def load_expert_dataset(path):
-    obj = torch.load(str(path), weights_only=False)
+    obj = torch.load(str(path), weights_only=True)
     obj.setdefault('episodes', [])
     obj.setdefault('meta', {})
     obj['data'] = _restore_data(obj.get('data') or {})

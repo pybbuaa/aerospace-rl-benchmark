@@ -4,14 +4,16 @@
 
 ## 契约
 
-- `obs_buf` / `rew_buf` 为 `float32`，内部物理状态为 `float64`。
+- 策略观测与回报是 float32。对接、交会与轨道转移使用 float64 物理状态，其他模型精度按实现记录。
+- 原生观测复用存储。保存轨迹时先克隆。GymVectorAdapter 默认返回独立快照。
+- control_dt 是相邻决策间隔，物理子步只用于内部积分。
 - `extras['time_outs']` 标记纯时间上限截断（供 rsl-rl 做 time-limit bootstrap）；
   `extras['terminal_observations']` 携带重置前的观测。
 - `completed_episodes` / `completed_successes` / `completed_returns` 在设备上累计；
   `complete` 是逐副本的成功标志。
 - 动作到达 `env.device`；隐式 host/device 拷贝会直接报错。
 - 物理、接触、奖励、重置与随机数都是带掩码的张量核，未激活副本被冻结且不消耗随机数。
-  每步唯一的 host 同步是 `bool(done.any())`，仅用于回合边界记账。
+  终端观测只在结束的副本上有效。跟踪和轨道转移在任务窗口结束时不做价值自举。
 
 设计主张及其验证条件见 [benchmark_report.zh-CN.md 附录 A](../benchmark_report.zh-CN.md#附录-a基础设施与可复验性)。
 

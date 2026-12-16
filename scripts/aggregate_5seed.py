@@ -1,225 +1,106 @@
-"""Aggregate the 5-seed benchmark protocol results into a report.
-
-Reads results/5seed/:
-    <task>/<method>/seed_<s>/eval_seed_<es>.json   learned-policy evals
-    <task>/<method>/seed_<s>/run.json              training cost records
-    <task>/baselines/<variant>/seed_<es>/baseline.json  classical baselines
-
-Statistics (protocol: fixed budget, no checkpoint selection):
-    - per (task, method): success rate mean / std / min across the 5 training
-      seeds, each seed's value = mean over the 5 held-out eval seeds.
-    - cost, dual caliber: mean interactions (transitions from run.json) and
-      mean train wall-clock seconds.
-    - optional sample-efficiency curves from the tensorboard event files
-      (first update reaching 90% of the run's own final rolling success).
-
-Writes results/5seed/summary.json and results/5seed/report.md.
-Usage: python scripts/aggregate_5seed.py
-"""
-
+"""Strict paired, final-checkpoint evaluation. Historical files are never mixed in."""
+import argparse
 import json
-import math
+import statistics
+import sys
 from pathlib import Path
 
-_ROOT = Path(__file__).resolve().parents[1]
-OUT_ROOT = _ROOT / "results" / "5seed"
-
-TASKS = [
-    "quadx",
-    "quadx_track",
-    "fixedwing",
-    "quadplane",
-    "rocket",
-    "missile",
-    "satellite",
-    "transfer",
-    "docking",
-    "rendezvous",
-]
-METHODS = ["ppo_scratch", "bc_ppo", "residual_ppo"]
-TRAIN_SEEDS = [11, 22, 33, 44, 55]
-EVAL_SEEDS = [1011, 1022, 1033, 1044, 1055]
-
-SUCCESS_KEYS = ("success_rate", "success")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts.protocol import (  # noqa: E402
+    DEV_SEED, EVAL_SEEDS, METHODS, OUT_ROOT, REPLICAS, TRAIN_SEEDS, VERSION,
+    read_json, valid_report, valid_training,
+)
+from scripts.run_experiment import TASKS, plant_kwargs  # noqa: E402
 
 
-def _success_rate(report):
-    for k in SUCCESS_KEYS:
-        if k in report:
-            return float(report[k])
-    return None
+def _report(path, task, seed, n, **expected):
+    rep = read_json(path)
+    if not valid_report(rep, task, seed, n=n, expected=expected):
+        raise ValueError(f"missing, stale or invalid evaluation {path}")
+    return rep
 
 
-def _mean(xs):
-    xs = [x for x in xs if x is not None]
-    return sum(xs) / len(xs) if xs else None
+def _summary(values):
+    return dict(success_mean=statistics.mean(values), success_min=min(values),
+                success_std=statistics.stdev(values) if len(values) > 1 else None,
+                success_per_seed=values, n_seeds=len(values))
 
 
-def _std(xs):
-    xs = [x for x in xs if x is not None]
-    if len(xs) < 2:
-        return None
-    m = sum(xs) / len(xs)
-    return math.sqrt(sum((x - m) ** 2 for x in xs) / (len(xs) - 1))
-
-
-def _load_json(path):
-    try:
-        return json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError):
-        return None
-
-
-def _success_tag(events_dir):
-    """Find the rolling-success scalar tag in a run's tensorboard events."""
-    try:
-        from tensorboard.backend.event_processing.event_accumulator import (
-            EventAccumulator,
-        )
-    except ImportError:
-        return None, None
-    acc = EventAccumulator(str(events_dir), size_guidance={"scalars": 0})
-    acc.Reload()
-    tags = [t for t in acc.Tags().get("scalars", []) if "success" in t.lower()]
-    if not tags:
-        return None, None
-    tag = sorted(tags)[0]
-    steps = [e.step for e in acc.Scalars(tag)]
-    vals = [e.value for e in acc.Scalars(tag)]
-    return steps, vals
-
-
-def _steps_to_threshold(steps, vals, frac=0.9):
-    """First step index reaching frac * final rolling value (sample efficiency)."""
-    if not vals:
-        return None
-    window = max(1, len(vals) // 20)
-    final = _mean(vals[-window:])
-    thr = frac * final
-    for s, v in zip(steps, vals):
-        if v >= thr:
-            return s
-    return None
-
-
-def aggregate():
-    summary = {"tasks": {}}
-    for task in TASKS:
-        troot = OUT_ROOT / task
-        if not troot.exists():
-            continue
-        tsum = {"methods": {}, "baselines": {}}
-
-        for method in METHODS:
-            per_seed = []
-            costs = []
-            sample_eff = []
-            for seed in TRAIN_SEEDS:
-                run_dir = troot / method / f"seed_{seed}"
-                srs = []
-                for es in EVAL_SEEDS:
-                    rep = _load_json(run_dir / f"eval_seed_{es}.json")
-                    if rep:
-                        srs.append(_success_rate(rep))
-                run_json = _load_json(run_dir / "run.json")
-                if run_json:
-                    costs.append(
-                        {
-                            "transitions": run_json.get("transitions"),
-                            "train_wall_seconds": run_json.get("train_wall_seconds"),
-                        }
-                    )
-                valid_srs = [x for x in srs if x is not None]
-                if valid_srs:
-                    per_seed.append(_mean(valid_srs))
-                steps, vals = _success_tag(run_dir)
-                if vals:
-                    sample_eff.append(_steps_to_threshold(steps, vals))
-            tsum["methods"][method] = {
-                "success_per_seed": per_seed,
-                "success_mean": _mean(per_seed),
-                "success_std": _std(per_seed),
-                "success_min": min(per_seed) if per_seed else None,
-                "n_seeds": len(per_seed),
-                "mean_transitions": _mean([c["transitions"] for c in costs]),
-                "mean_train_wall_seconds": _mean([c["train_wall_seconds"] for c in costs]),
-                "steps_to_90pct_final": _mean(sample_eff),
-            }
-
-        broot = troot / "baselines"
-        if broot.exists():
-            for variant_dir in sorted(broot.iterdir()):
-                if not variant_dir.is_dir():
-                    continue
-                srs = []
-                for es in EVAL_SEEDS:
-                    sdir = variant_dir / f"seed_{es}"
-                    rep = _load_json(sdir / "baseline.json")
-                    if rep is None:
-                        rep = _load_json(sdir / f"baseline_{variant_dir.name}.json")
-                    if rep is None and sdir.exists():
-                        cands = sorted(sdir.glob("baseline*.json"))
-                        if cands:
-                            rep = _load_json(cands[0])
-                    if rep:
-                        sr = _success_rate(rep)
-                        if sr is not None:
-                            srs.append(sr)
-                if srs:
-                    tsum["baselines"][variant_dir.name] = {
-                        "success_mean": _mean(srs),
-                        "success_std": _std(srs),
-                        "n_eval_seeds": len(srs),
-                    }
-        summary["tasks"][task] = tsum
-
-    OUT_ROOT.mkdir(parents=True, exist_ok=True)
-    (OUT_ROOT / "summary.json").write_text(json.dumps(summary, indent=2))
-    _write_report(summary)
-    print(f"wrote {OUT_ROOT / 'summary.json'} and {OUT_ROOT / 'report.md'}")
+def aggregate(root=None, tasks=None, methods=METHODS, smoke=False):
+    root = Path(root or OUT_ROOT)
+    if smoke:
+        root = root / "smoke"
+    seeds = TRAIN_SEEDS[:1] if smoke else TRAIN_SEEDS
+    test = [DEV_SEED] if smoke else EVAL_SEEDS
+    n = 8 if smoke else REPLICAS
+    tasks = tasks or [t for t in TASKS if (root / t).is_dir()]
+    if not tasks or not methods:
+        raise ValueError("no experiments selected")
+    summary = dict(protocol_version=VERSION, smoke=smoke, train_seeds=seeds,
+                   eval_seeds=test, replicas=n, tasks={})
+    lines = ["# " + ("Development check" if smoke else "Final checkpoint evaluation"), "",
+             "Learned policies use the sample SD across training seeds. "
+             "Baseline SD describes variation across evaluation seeds.", "",
+             "| Task | Method | Mean | SD | Worst seed | Wins / losses vs default |",
+             "|---|---|---:|---:|---:|---:|"]
+    for task in tasks:
+        folder = root / task
+        kwargs = plant_kwargs(task)
+        base = [_report(folder / "baselines" / "default" / f"seed_{es}" / "baseline.json",
+                        task, es, n, variant="default", env_kwargs=kwargs) for es in test]
+        baseline = _summary([r["success_rate"] for r in base])
+        baseline["controller"] = base[0]["baseline"]
+        results = {}
+        summary["tasks"][task] = dict(methods=results, baselines={"default": baseline})
+        budget = None
+        for method in methods:
+            values, wall, paired = [], [], []
+            for seed in seeds:
+                run_dir = folder / method / f"seed_{seed}"
+                if not valid_training(run_dir, task, method, seed):
+                    raise ValueError(f"invalid training artifacts {run_dir}")
+                run = read_json(run_dir / "run.json")
+                cfg = read_json(run_dir / "config.json")
+                if budget is None:
+                    budget = run["transitions"]
+                if run["transitions"] != budget or cfg["env_kwargs"] != kwargs:
+                    raise ValueError(f"unmatched training budget or plant in {run_dir}")
+                wall.append(run["train_wall_seconds"])
+                scores = []
+                wins = losses = common = 0
+                for es, ref in zip(test, base, strict=True):
+                    rep = _report(run_dir / f"eval_seed_{es}.json", task, es, n,
+                                  env_kwargs=kwargs, artifacts=run["artifacts"],
+                                  experiment_meta=cfg["experiment_meta"],
+                                  initial_obs_sha256=ref["initial_obs_sha256"])
+                    scores.append(rep["success_rate"])
+                    for a, b in zip(rep["episodes"], ref["episodes"], strict=True):
+                        wins += a["success"] and not b["success"]
+                        losses += b["success"] and not a["success"]
+                        common += a["success"] and b["success"]
+                paired.append(dict(train_seed=seed, scores=scores, wins=wins, losses=losses,
+                                   both_succeed=common, delta=(wins-losses)/(len(test)*n)))
+                values.append(statistics.mean(scores))
+            results[method] = dict(**_summary(values), paired=paired, mean_transitions=budget,
+                                   mean_train_wall_seconds=statistics.mean(wall))
+        for name, stats in [(baseline["controller"], baseline), *results.items()]:
+            sd = stats["success_std"]
+            spread = "—" if sd is None else f"{sd:.2%}"
+            pair = stats.get("paired")
+            counts = ("—" if not pair else
+                      f"{sum(p['wins'] for p in pair)} / {sum(p['losses'] for p in pair)}")
+            lines.append(f"| {task} | {name} | {stats['success_mean']:.2%} | {spread} | "
+                         f"{stats['success_min']:.2%} | {counts} |")
+    (root / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8")
+    (root / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return summary
 
 
-def _write_report(summary):
-    lines = [
-        "# 5-Seed Benchmark Protocol -- Results",
-        "",
-        "Protocol: 5 training seeds (11/22/33/44/55), 5 held-out eval seeds",
-        "(1011/1022/1033/1044/1055), fixed budget per task, no checkpoint",
-        "selection. Each seed's success rate is the mean over the 5 eval seeds;",
-        "mean +/- std is across training seeds. Baselines share the task's",
-        "env configuration and read only the policy observation group.",
-        "",
-    ]
-    for task, tsum in summary["tasks"].items():
-        lines += [f"## {task}", "", "| method | success rate (mean±std) | min seed | transitions | train wall |", "|---|---|---|---|---|"]
-        rows = [(f"baseline: {n}", tsum["baselines"][n]) for n in tsum["baselines"]]
-        rows += [(m, tsum["methods"].get(m) or {}) for m in METHODS]
-        for name, d in rows:
-            if not d or d.get("success_mean") is None:
-                continue
-            sr = d["success_mean"]
-            std = d.get("success_std")
-            mn = d.get("success_min")
-            tr = d.get("mean_transitions")
-            wall = d.get("mean_train_wall_seconds")
-            lines.append(
-                "| {} | {:.3f} ± {:.3f} | {:.3f} | {} | {} |".format(
-                    name,
-                    sr,
-                    std if std is not None else float("nan"),
-                    mn if mn is not None else float("nan"),
-                    f"{tr / 1e6:.1f}M" if tr else "--",
-                    f"{wall / 3600:.2f} h" if wall else "--",
-                )
-            )
-        se = {m: tsum["methods"][m].get("steps_to_90pct_final") for m in METHODS if tsum["methods"].get(m)}
-        if any(v is not None for v in se.values()):
-            lines += ["", "Sample efficiency (updates to 90% of the run's own final rolling success):"]
-            lines += [f"- {m}: {v:.0f}" for m, v in se.items() if v is not None]
-        lines.append("")
-    (OUT_ROOT / "report.md").write_text("\n".join(lines))
-
-
 if __name__ == "__main__":
-    aggregate()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out-root", type=Path, default=OUT_ROOT)
+    parser.add_argument("--tasks", nargs="+", choices=TASKS)
+    parser.add_argument("--methods", nargs="+", choices=METHODS, default=METHODS)
+    parser.add_argument("--smoke", action="store_true")
+    args = parser.parse_args()
+    aggregate(args.out_root, args.tasks, args.methods, args.smoke)

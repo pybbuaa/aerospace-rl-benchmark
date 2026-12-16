@@ -132,7 +132,7 @@ class SatelliteAttitudeEnv(BaseEnv, ResidualActionMixin):
     quaternion wxyz (4), 3-vector attitude error via the quaternion log
     map (3), body angular velocity (3), gimbal sin/cos (2*num_cmgs), gimbal
     rates (num_cmgs), normalized manipulability metric (1), and a min-norm
-    unit-torque allocation direction (3). Actions are per-CMG gimbal-rate
+    unit-torque allocation direction (num_cmgs). Actions are per-CMG gimbal-rate
     commands scaled from [-1, 1] to [-3, 3] rad/s. Success terminates
     immediately with settle bonus when |att_err| < 0.05 rad and |omega| <
     0.02 rad/s; failure when |omega| > 10 rad/s; truncation at 1200 steps.
@@ -319,35 +319,45 @@ class SatelliteAttitudeEnv(BaseEnv, ResidualActionMixin):
         cos=theta.cos().unsqueeze(-1);sin=theta.sin().unsqueeze(-1)
         return cos*self.rotor_axes_ref+sin*self.g_cross_r0
 
-    def _dynamics(self,q,w,theta,delta):
-        """Compute (q_dot, w_dot) for the rigid bus + CMG cluster at the current state."""
-        n=q.shape[0]
-        r=self._rotor_axes(theta)                                   # (n,N,3)
-        h_dyn = self.rotor_h_dyn if torch.is_tensor(self.rotor_h_dyn) else torch.as_tensor(self.rotor_h_dyn, device=q.device, dtype=q.dtype)
-        h_momentum=h_dyn.view(-1,1)*r.sum(1)                        # stored rotor momentum
-        gr=torch.linalg.cross(self.gimbal_axes.expand(n,-1,-1),r,dim=-1)
-        tau=-(h_dyn.view(-1,1,1)*delta.unsqueeze(-1)*gr).sum(1)       # CMG reaction torque
-        wdot=(-torch.linalg.cross(w,self.inertia*w)
-              -torch.linalg.cross(w,h_momentum)+tau)/self.inertia
-        w_quat=torch.zeros_like(q);w_quat[:,1:]=w
-        return .5*quat_mul(q,w_quat),wdot
+    def _integrate(self, delta, mask):
+        """RK4 with constant gimbal rates and one geometry evaluation per stage time."""
+        dt = self.dt
+        # Gimbal angles are prescribed. Midpoint stages share geometry and each
+        # endpoint is the start of the next substep. Evaluate 2*S+1 times together.
+        times = torch.arange(2 * self.substeps + 1, device=delta.device, dtype=delta.dtype)
+        angles = self.gimbal + (times[:, None, None] * (0.5 * dt)) * delta
+        axes = self._rotor_axes(angles)
+        derivatives = torch.linalg.cross(self.gimbal_axes[None, None], axes, dim=-1)
+        h = self.rotor_h_dyn
+        if torch.is_tensor(h):
+            h = h.reshape(-1, 1)
+        momentum = axes.sum(-2) * h
+        torque = -(derivatives * delta[..., None]).sum(-2) * h
+        inertia = self.inertia
 
-    def _integrate(self,delta,mask):
-        """RK4 the (q,omega,gimbal) state with constant commanded gimbal rates."""
-        q,w,th=self.q,self.omega,self.gimbal;dt=self.dt
-        for _ in range(self.substeps):
-            qd1,wd1=self._dynamics(q,w,th,delta)
-            qd2,wd2=self._dynamics(q+dt*.5*qd1,w+dt*.5*wd1,th+dt*.5*delta,delta)
-            qd3,wd3=self._dynamics(q+dt*.5*qd2,w+dt*.5*wd2,th+dt*.5*delta,delta)
-            qd4,wd4=self._dynamics(q+dt*qd3,w+dt*wd3,th+dt*delta,delta)
-            qn=q+dt/6*(qd1+2*qd2+2*qd3+qd4)
-            wn=w+dt/6*(wd1+2*wd2+2*wd3+wd4)
-            qn=qn/qn.norm(dim=-1,keepdim=True)
-            thn=(th+dt*delta+math.pi)%(2*math.pi)-math.pi
-            q=torch.where(mask[:,None],qn,q);w=torch.where(mask[:,None],wn,w)
-            th=torch.where(mask[:,None],thn,th)
-        self.q.copy_(q);self.omega.copy_(w);self.gimbal.copy_(th)
-        self.gimbal_rate.copy_(torch.where(mask[:,None],delta,self.gimbal_rate))
+        def rates(q, w, i):
+            xyz = q[:, 1:]
+            scalar = -(xyz * w).sum(-1, keepdim=True)
+            vector = q[:, :1] * w + torch.linalg.cross(xyz, w)
+            gyro = torch.linalg.cross(w, inertia * w + momentum[i])
+            return 0.5 * torch.cat((scalar, vector), -1), (torque[i] - gyro) / inertia
+
+        q, w = self.q, self.omega
+        for i in range(0, 2 * self.substeps, 2):
+            q1, w1 = rates(q, w, i)
+            q2, w2 = rates(q + dt/2*q1, w + dt/2*w1, i + 1)
+            q3, w3 = rates(q + dt/2*q2, w + dt/2*w2, i + 1)
+            q4, w4 = rates(q + dt*q3, w + dt*w3, i + 2)
+            q = q + dt/6 * (q1 + 2*q2 + 2*q3 + q4)
+            w = w + dt/6 * (w1 + 2*w2 + 2*w3 + w4)
+            q = q / q.norm(dim=-1, keepdim=True)
+        # Wrap only at the policy boundary. Adding pi at every substep loses
+        # small increments, particularly near the home position.
+        end = angles[-1]
+        wrapped = torch.where(end.abs() < math.pi, end, (end + math.pi) % (2 * math.pi) - math.pi)
+        for state, value in ((self.q, q), (self.omega, w), (self.gimbal, wrapped),
+                             (self.gimbal_rate, delta)):
+            state.copy_(torch.where(mask[:, None], value, state))
 
     def _attitude_error(self):
         """Return the 3-vector attitude error log map: current^-1 * target."""
@@ -420,7 +430,7 @@ class SatelliteAttitudeEnv(BaseEnv, ResidualActionMixin):
         return quat_err
 
     def _update_observation(self):
-        """Copy the float64 internal observation into the float32 obs_buf used downstream."""
+        """Refresh the policy observation without replacing its storage."""
         if self.obs_buf is None:
             self.obs_buf=torch.zeros(self._observation.shape,device=self.device,dtype=torch.float32)
         self.obs_buf.copy_(self._observation)
@@ -432,10 +442,7 @@ class SatelliteAttitudeEnv(BaseEnv, ResidualActionMixin):
         updates persistent buffers in place, so an execution backend may replay
         it as one CUDA graph; the reset and logging decisions stay here.
         """
-        if actions.device != torch.device(self.device):
-            raise ValueError(
-                "Actions must already be on env.device; implicit host/device copies are disabled"
-            )
+        self._validate_actions(actions)
         actions = self._residual_input(actions)
         term_out, trunc_out, done, time_outs, success_rate = self._step_core(actions)
         # Fresh tensors per step, as before: callers may keep them.
@@ -449,7 +456,7 @@ class SatelliteAttitudeEnv(BaseEnv, ResidualActionMixin):
         else:
             self.extras.pop("episode", None)
 
-        if done_any or not getattr(self, "_skip_empty_resets", False):
+        if done_any:
             self.reset_idx(self.reset_buf)
         elif self._domain_randomize:
             # Preserve the original per-step randomization seed sequence.

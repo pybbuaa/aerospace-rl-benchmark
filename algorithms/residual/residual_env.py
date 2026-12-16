@@ -200,7 +200,7 @@ class ResidualVecEnv:
         else:
             rho = _as_channel_vector(residual_rho, a, d)
             limits = rho * width
-        if float(limits.min()) <= 0.0:
+        if not torch.isfinite(limits).all() or float(limits.min()) <= 0.0:
             raise ValueError("residual limits must be strictly positive")
         if torch.any(limits > 0.5 * width + 1e-12):
             raise ValueError(
@@ -276,11 +276,7 @@ class ResidualVecEnv:
         s["nominal_abs_sum_channel"] += nominal.abs().sum(0).to(torch.float32)
         clipped = composed.abs() > (self.action_upper + 1e-6)
         s["composed_clip_envsteps"] += clipped.any(-1).sum().to(torch.float32)
-        scale_t = self.last_authority_scale
-        if torch.is_tensor(scale_t):
-            scale_t = scale_t.to(device=r_abs.device, dtype=r_abs.dtype)
-        eff_limit = self.residual_limit.abs().to(r_abs.dtype) * scale_t
-        at_limit = r_abs > (eff_limit - 1e-4)
+        at_limit = (self.last_limit > 0) & (r_abs >= self.last_limit * 0.9999)
         s["residual_clip_envsteps"] += at_limit.any(-1).sum().to(torch.float32)
         # residual opposing the nominal action on at least one channel
         cancelling = (residual * nominal).sum(-1) < 0
@@ -332,7 +328,7 @@ class ResidualVecEnv:
     def set_authority_fraction(self, fraction):
         """Scale the residual authority (success-gated curriculum hook target)."""
         fraction = float(fraction)
-        if not 0.0 <= fraction:
+        if not math.isfinite(fraction) or fraction < 0:
             raise ValueError("authority fraction must be non-negative")
         self.authority_fraction = fraction
         return fraction
@@ -350,8 +346,32 @@ class ResidualVecEnv:
             g = torch.sigmoid((float(gate["near"]) - phase) / max(soft, 1e-6))
             gain = float(gate.get("gain", 1.0))
             scale = scale * (1.0 + gain * g).unsqueeze(-1)
-        self.last_authority_scale = scale.mean()  # stay on device; no host sync
+        self.last_authority_scale = scale.mean()  # stay on device
         return scale
+
+    def checkpoint_config(self):
+        channels = self.residual_rho.tolist()
+        return {
+            "controller": self.teacher_identity,
+            "controller_type": type(self.controller).__name__,
+            "controller_design": self.controller_design,
+            "variant": self.variant,
+            "authority": self.physics_limits(),
+            "authority_fraction": self.authority_fraction,
+            "residual_rho": {"channels": channels, "gate": self.phase_gate}
+            if self.phase_gate else channels,
+            "residual_squash": self.residual_squash,
+        }
+
+    def _compose(self, action, nominal, limit):
+        unit = action.tanh() if self.residual_squash == "tanh" else action.clamp(-1, 1)
+        residual = unit * limit
+        composed = nominal + residual
+        return residual, composed, composed.clamp(self.action_lower, self.action_upper)
+
+    def applied_for_last_step(self, action):
+        """Counterfactual action with the same gate and controller state, no second call."""
+        return self._compose(action, self.last_nominal, self.last_limit)[2]
 
     def physics_limits(self):
         """Per-channel residual authority in the task's physical units (if known)."""
@@ -435,12 +455,8 @@ class ResidualVecEnv:
             policy_action.dtype
         ).to(policy_action.dtype)
         limit = limit.clamp_max(0.5 * self._width)
-        if self.residual_squash == "tanh":
-            residual = torch.tanh(policy_action) * limit
-        else:
-            residual = policy_action.clamp(-1.0, 1.0) * limit
-        composed = nominal + residual
-        applied = composed.clamp(self.action_lower, self.action_upper)
+        self.last_limit = limit
+        residual, composed, applied = self._compose(policy_action, nominal, limit)
         self._record(nominal, residual, composed, applied)
         self.last_policy_action = policy_action
         self.last_nominal = nominal
@@ -473,6 +489,30 @@ class ResidualVecEnv:
 
     def __getattr__(self, name):
         return getattr(self.env, name)
+
+
+def restore_residual(env, task, cfg):
+    """Restore a conventional base and the exact action transform saved during training."""
+    from algorithms.baselines.baselines import build_baseline
+
+    spec = cfg.get("residual") or {}
+    if not spec or not spec.get("enabled", True):
+        return env
+    variant, design = spec.get("variant"), spec.get("controller_design") or None
+    controller = build_baseline(task, env, variant, design=design)
+    if spec.get("controller_type", type(controller).__name__) != type(controller).__name__:
+        raise ValueError("checkpoint requires a different base controller")
+    rho = spec.get("residual_rho", cfg.get("residual_rho"))
+    limit = (spec.get("authority") or {}).get("residual_limit_normalized")
+    if rho is None and limit is None:
+        raise ValueError("no residual authority recorded in checkpoint config")
+    wrapped = ResidualVecEnv(
+        env, controller, task=task, variant=variant, controller_design=design,
+        residual_rho=rho, residual_limit=limit if rho is None else None,
+        residual_squash=spec.get("residual_squash", cfg.get("residual_squash", "tanh")),
+    )
+    wrapped.set_authority_fraction(spec.get("authority_fraction", 1.0))
+    return wrapped
 
 
 def _find_residual(env, _seen=None):

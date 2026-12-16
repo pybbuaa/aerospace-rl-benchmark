@@ -4,7 +4,9 @@
 
 ## Contract
 
-- `obs_buf` / `rew_buf` are `float32`, internal physics state is `float64`.
+- Policy observations and rewards are float32. Docking, rendezvous and transfer maintain float64 physical states. Other plants use their own precision.
+- Native observations borrow storage. Clone before retaining a trajectory. GymVectorAdapter returns snapshots by default.
+- control_dt measures seconds between decisions, including all physics substeps.
 - `extras['time_outs']` marks pure time-limit truncations (for rsl-rl
   time-limit bootstrapping); `extras['terminal_observations']` carries the
   pre-reset observation.
@@ -12,8 +14,8 @@
   accumulate on device; `complete` is the per-replica success flag.
 - Actions arrive on `env.device`; implicit host/device copies raise.
 - Physics, contacts, reward, reset and RNG are masked tensor kernels, so
-  inactive replicas are frozen and draw no random numbers. The only per-step
-  host sync is `bool(done.any())`, which gates episode-boundary bookkeeping.
+  inactive replicas are frozen. Terminal observations are defined on finished rows.
+  The tracking and orbit-transfer mission horizons do not bootstrap.
 
 Design claims and their verification conditions are written up in
 [benchmark_report.md §Appendix A](../benchmark_report.md#appendix-a-infrastructure-and-reproducibility).

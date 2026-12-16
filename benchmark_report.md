@@ -1,3 +1,5 @@
+> **Historical record.** These settings and results predate version 0.2. See the [current protocol](docs/verified.md) for the dynamics, scoring, seeds and commands.
+
 # AerospaceRL Benchmark Technical Report
 
 **English** · [简体中文](benchmark_report.zh-CN.md)

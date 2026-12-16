@@ -71,9 +71,9 @@ frozen and consume no random numbers.
 ## 5. Observation Space
 
 Float32, unbounded, exposed under the `'policy'` TensorDict key. Total
-dimension $14 + 3N$: 26 for $N = 4$, 32 for $N = 6$. Slice ranges below are
+dimension $11+4N$: 27 for $N = 4$, 35 for $N = 6$. Slice ranges below are
 for $N = 4$; for $N = 6$ the three gimbal blocks widen to
-$[10{:}16], [16{:}22], [22{:}28]$ and the tail shifts to $28$ and $[29{:}32]$.
+$[10{:}16], [16{:}22], [22{:}28]$ and the tail shifts to $28$ and $[29{:}35]$.
 
 | Slice | Dim | Content |
 |---|---|---|
@@ -84,7 +84,7 @@ $[10{:}16], [16{:}22], [22{:}28]$ and the tail shifts to $28$ and $[29{:}32]$.
 | `[14:18]` | $N$ | $\cos\theta_i$ |
 | `[18:22]` | $N$ | gimbal rates $\dot\theta_i$ |
 | `[22:23]` | 1 | normalized manipulability $m(J) = \sqrt{\det(JJ^{\top})}/h^{3}$ |
-| `[23:26]` | 3 | damped unit-torque allocation $J_u^{\top}(J_u J_u^{\top} + I_3)^{-1} e_{\log}$ |
+| `[23:27]` | $N$ | damped unit-torque allocation $J_u^{\top}(J_u J_u^{\top} + I_3)^{-1} e_{\log}$ |
 
 The allocation feature is the minimum-norm, unit-damped gimbal-rate vector
 that would produce torque along the attitude-error axis through the

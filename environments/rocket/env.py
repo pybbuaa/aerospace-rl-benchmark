@@ -78,6 +78,7 @@ from algorithms.baselines.baselines import RocketPDGBaseline
 from environments.common.residual import ResidualActionMixin
 from environments.common.base_env import BaseEnv
 from environments.common.domain_randomization import (
+    realistic_ranges,
     apply_static_perturbation,
     apply_staged_domain_randomization,
     stage_domain_randomization,
@@ -452,6 +453,7 @@ class RocketLandingEnv(BaseEnv, ResidualActionMixin):
         for k in keys:
             self.completed_metrics[f"rew_{k}"] = torch.zeros_like(self.touch_speed)
 
+        self.completed_metrics["fuel_remaining_frac"] = torch.zeros_like(self.touch_speed)
         self.extras = dict()
         self.cfg = dict(self.task_cfg)
         self.cfg["reward"] = dict(self.reward_cfg)
@@ -498,27 +500,7 @@ class RocketLandingEnv(BaseEnv, ResidualActionMixin):
         self._dr_counter = 0
         default_dr = self.DEFAULT_DOMAIN_RANDOMIZE
         if self.plant.realistic:
-            default_dr = dict(default_dr)
-            default_dr.update(
-                {
-                    "sensor": (0.8, 1.2),
-                    "cg": (0.98, 1.02),
-                    "cg_y": (0.98, 1.02),
-                    "cg_z": (0.98, 1.02),
-                    "inertia": (0.9, 1.1),
-                    "inertia_x": (0.9, 1.1),
-                    "inertia_y": (0.9, 1.1),
-                    "inertia_z": (0.9, 1.1),
-                    "cl_alpha": (0.92, 1.08),
-                    "cd0": (0.85, 1.15),
-                    "stall": (0.90, 1.10),
-                    "oswald": (0.95, 1.05),
-                    "actuator_deadband": (0.50, 2.0),
-                    "actuator_backlash": (0.50, 2.0),
-                    "actuator_asymmetry": (0.70, 1.30),
-                    "actuator_delay": (0.0, 2.0),
-                }
-            )
+            default_dr = realistic_ranges(default_dr, cg=(0.98, 1.02))
         self._domain_randomize = resolve_domain_randomize(domain_randomize, default_dr)
         self.cfg["domain_randomize"] = (
             dict(self._domain_randomize) if self._domain_randomize else None
@@ -593,10 +575,7 @@ class RocketLandingEnv(BaseEnv, ResidualActionMixin):
         reset) into segments that update persistent buffers in place, so an
         execution backend may replay each segment as one CUDA graph.
         """
-        if actions.device != torch.device(self.device):
-            raise ValueError(
-                "Actions must already be on env.device; implicit host/device copies are disabled"
-            )
+        self._validate_actions(actions)
         actions = self._residual_input(actions)
         self._step_begin(actions)
         for i in range(self.inner_steps):
@@ -795,6 +774,7 @@ class RocketLandingEnv(BaseEnv, ResidualActionMixin):
         nonfatal_touch = landed & ~self.fatal_collision
         self.completed_metrics["pad_touch_rate"] += landed.to(COMPUTE_DTYPE)
         self.completed_metrics["nonfatal_touch_rate"] += nonfatal_touch.to(COMPUTE_DTYPE)
+        self.completed_metrics["fuel_remaining_frac"] += torch.where(done, self.plant.fuel, 0.0)
         self.completed_metrics["touch_speed"] += torch.where(landed, self.touch_speed, 0.0)
         self.completed_metrics["touch_ang_vel"] += torch.where(landed, self.touch_ang_vel, 0.0)
         self.completed_metrics["touch_tilt"] += torch.where(landed, self.touch_tilt, 0.0)

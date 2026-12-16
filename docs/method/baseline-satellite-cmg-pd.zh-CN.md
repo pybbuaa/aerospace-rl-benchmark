@@ -8,7 +8,7 @@ CMG 姿态控制任务的传统基线是四元数比例—微分（PD）控制�
 
 ## 2. 接口约定
 
-- **观测**：仅 `'policy'` 组，$o=[q,e,\omega,\sin\theta,\cos\theta,\dot\theta,m,a_{\mathrm{alloc}}]$，$q$ 为星体四元数、$e$ 为体系姿态误差对数映射、$\omega$ 为体速率、$\theta$ 为框架角（$N\in\{4,6\}$）、$m$ 为归一化可操作度、$a_{\mathrm{alloc}}$ 为控制器不使用的分配特征。观测维度 $14+3N$（4-CMG 为 26，6-CMG 为 32）。控制器消费 $e$（`o[:,4:7]`）、$\omega$（`o[:,7:10]`）、$(\sin\theta,\cos\theta)$（`o[:,10:10+2N]`）与 $m$（`o[:,10+3N]`）。
+- **观测**：仅 `'policy'` 组，$o=[q,e,\omega,\sin\theta,\cos\theta,\dot\theta,m,a_{\mathrm{alloc}}]$，$q$ 为星体四元数、$e$ 为体系姿态误差对数映射、$\omega$ 为体速率、$\theta$ 为框架角（$N\in\{4,6\}$）、$m$ 为归一化可操作度、$a_{\mathrm{alloc}}$ 为控制器不使用的分配特征。观测维度 $11+4N$（4-CMG 为 27，6-CMG 为 35）。控制器消费 $e$（`o[:,4:7]`）、$\omega$（`o[:,7:10]`）、$(\sin\theta,\cos\theta)$（`o[:,10:10+2N]`）与 $m$（`o[:,10+3N]`）。
 - **构造期环境常量**：`num_gimbals`、转子动量 `rotor_h_dyn` $h$、转速 `rotor_speed` $\Omega$、对角星体惯量 `inertia` $I$、参考转子轴 `rotor_axes_ref` $\{r_i^0\}$、预计算叉积 `g_cross_r0` $\{g_i\times r_i^0\}$、动作缩放 `action_scale` $s_a=3$ rad/s。
 - **逐回合状态**：无。控制器跨回合无记忆；`reset_idx` 为基类空操作。设备端诊断累加器（钳位/非有限步数、可操作度下限、峰值储存动量）仅用于报告，从不回馈控制律。
 - **动作**：$a\in[-1,1]^N$，环境转为框架速率 $\dot\theta=s_aa$；故 $|a_i|=1$ 恰为 $\pm3$ rad/s 速率界。plant 无硬框架止挡（角度在 $\pm\pi$ 回绕）。

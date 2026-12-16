@@ -26,9 +26,9 @@ conventions below are verified against `SatelliteAttitudeEnv`
   rate, $\theta\in\mathbb{R}^{N}$ the gimbal angles ($N\in\{4,6\}$),
   $m$ the normalized cluster manipulability, and $a_{\mathrm{alloc}}$ an
   allocation feature the controller does not use. The implemented
-  observation dimension is $14+3N$ (26 for the 4-CMG cluster, 32 for the
+  observation dimension is $11+4N$ (27 for the 4-CMG cluster, 35 for the
   6-CMG cluster: 4 quaternion + 3 error + 3 rate + $3N$ gimbal features
-  + 1 manipulability + 3 allocation). The controller consumes $e$ (`o[:, 4:7]`),
+  + 1 manipulability + $N$ allocation). The controller consumes $e$ (`o[:, 4:7]`),
   $\omega$ (`o[:, 7:10]`), $(\sin\theta,\cos\theta)$
   (`o[:, 10:10+2N]`) and $m$ (`o[:, 10+3N]`).
 - **Environment constants at construction.** `num_gimbals`, the dynamic

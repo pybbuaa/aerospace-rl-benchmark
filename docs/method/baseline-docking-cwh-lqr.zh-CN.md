@@ -1,3 +1,5 @@
+> **历史版本**　本文保留旧实验的参数与结果。0.2 版的传播模型、评分、种子和复现命令见[现行协议](../verified.zh-CN.md)。
+
 # Docking 基线：辛精确 CWH 离散 LQR + 约束层（`DockingCWHLQRBaseline`）
 
 **简体中文** · [English](baseline-docking-cwh-lqr.md)

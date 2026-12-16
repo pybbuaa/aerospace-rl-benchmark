@@ -13,7 +13,7 @@ the ICML benchmark experiments so that every runner (`run_experiment.py`,
     Used for the atmospheric robustness recovery study (E3).
 - ``T2_ood_mismatch``:
     Out-of-distribution stress tier (`aero="realistic"`, `domain_randomize=True`,
-    plus wider perturbation scale metadata for OOD evaluation).
+    widening the base plant intervals by 50% while retaining realistic extras).
 """
 
 from __future__ import annotations
@@ -68,6 +68,24 @@ def tier_env_kwargs(task: str, tier: str, env_cls: type | None = None) -> dict[s
     kw: dict[str, Any] = {"domain_randomize": bool(spec["domain_randomize"])}
     if task in AERO_REALISTIC_TASKS:
         kw["aero"] = str(spec["aero"])
+
+    if env_cls is None:
+        from environments import ENV_REGISTRY
+
+        env_cls = ENV_REGISTRY[task][0]
+    scale = spec["dr_scale"]
+    if scale != 1.0:
+        # The constructor merges explicit overrides with realism-specific ranges.
+        ranges = {}
+        for name, (lo, hi) in env_cls.DEFAULT_DOMAIN_RANDOMIZE.items():
+            half = scale * (hi - lo) / 2
+            mid = (hi + lo) / 2
+            if not 0 < half < mid:
+                raise ValueError(f"invalid scaled range for {name}")
+            ranges[name] = (mid - half, mid + half)
+        if not ranges:
+            raise ValueError(f"no scalable plant parameters for {task}")
+        kw["domain_randomize"] = ranges
 
     if env_cls is not None:
         sig = inspect.signature(env_cls.__init__)

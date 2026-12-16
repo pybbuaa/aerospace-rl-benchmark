@@ -1,69 +1,20 @@
-"""实验编排：训练 → 基线 → 评估。
-
-用法:
-    python scripts/run_experiment.py                     # 全部阶段
-    python scripts/run_experiment.py --phase train       # 只训练
-    python scripts/run_experiment.py --phase eval        # 只评估
-    python scripts/run_experiment.py --phase baselines   # 只跑基线
-    python scripts/run_experiment.py --tasks quadx missile --seeds 11 22
-
-实验矩阵: 3 方法 × 5 种子 × 10 任务 = 150 次训练
-    methods:  ppo_scratch | bc_ppo | residual_ppo
-    seeds:    11 22 33 44 55
-    eval种子: 1011 1022 1033 1044 1055
-
-输出目录: results/5seed/<task>/<method>/seed_<s>/
-已存在 run.json 的 run 会自动跳过（可断点续跑）。
-日志只记录关键事件（开始/完成/失败），不保存子进程的训练 stdout。
-"""
-
+"""One fresh process per run. Use --smoke for an isolated end-to-end check."""
 import argparse
 import importlib
 import json
 import multiprocessing as mp
-import shutil
 import subprocess
 import sys
-import time
 from pathlib import Path
 
-# --------------------------------------------------------------------------- #
-# 实验参数（与 run_5seed.py 一致，保证对比公平）
-# --------------------------------------------------------------------------- #
 _ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_ROOT))
 
-TASKS = [
-    "quadx", "quadx_track", "fixedwing", "quadplane", "rocket",
-    "missile", "satellite", "transfer", "docking", "rendezvous",
-]
-TRAIN_SEEDS = [11, 22, 33, 44, 55]
-EVAL_SEEDS = [1011, 1022, 1033, 1044, 1055]
-METHODS = ["ppo_scratch", "bc_ppo", "bc_ppo_stable", "residual_ppo"]
+from scripts.protocol import (  # noqa: E402
+    DEV_SEED, EVAL_SEEDS, METHODS, OUT_ROOT, REPLICAS, TRAIN_SEEDS,
+    read_json, training_id, valid_report, valid_training,
+)
 
-BC_RECIPE = dict(steps=512, epochs=100, batch_size=8192, lr=1e-3, fit_critic=True)
-# Tasks whose expert episode outlasts the shared 512-step BC horizon. Their
-# rollouts must cover one full episode (steps=None -> env.max_steps).
-# docking (500), satellite (~320) and transfer (166) still fit in 512 steps.
-BC_FULL_EPISODE_TASKS = {
-    "quadx", "quadx_track", "fixedwing", "quadplane", "rocket", "missile", "rendezvous",
-}
-
-
-def _bc_recipe(task):
-    """共享 BC 配方，仅对长回合任务覆盖采集步数。"""
-    if task in BC_FULL_EPISODE_TASKS:
-        return dict(BC_RECIPE, steps=None)
-    return BC_RECIPE
-
-
-RESIDUAL_RHO = 0.05
-BACKEND = "gpu"
-
-OUT_ROOT = _ROOT / "results" / "5seed"
-LOG_FILE = OUT_ROOT / "experiment.log"
-
-# 每个任务对应的训练模块（提供 main(**overrides) 入口）
 TRAIN_MODULES = {
     "quadx": "environments.multirotor.train_quadx",
     "quadx_track": "environments.multirotor.train_quadx_track",
@@ -77,287 +28,127 @@ TRAIN_MODULES = {
     "rendezvous": "environments.satellite.rendezvous_docking.train_rendezvous",
 }
 
-
-def log(msg):
-    """写一行日志到控制台和 experiment.log。"""
-    line = f"[{time.strftime('%m-%d %H:%M:%S')}] {msg}"
-    print(line, flush=True)
-    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with open(LOG_FILE, "a") as f:
-        f.write(line + "\n")
+TASKS = ["quadx", "quadx_track", "fixedwing", "quadplane", "rocket",
+         "satellite", "transfer", "docking", "rendezvous"]
 
 
-# --------------------------------------------------------------------------- #
-# 训练阶段
-# --------------------------------------------------------------------------- #
-def _proc_error(proc):
-    """失败原因：优先 stderr 最后一行，其次信号名（段错误时 stderr 往往为空）。"""
-    if proc is None:
-        return "subprocess failed to start"
-    lines = [s for s in (proc.stderr or "").splitlines() if s.strip()]
-    if lines:
-        return lines[-1]
-    if proc.returncode < 0:
-        try:
-            import signal as _signal
-            return f"killed by {_signal.Signals(-proc.returncode).name}"
-        except ValueError:
-            return f"killed by signal {-proc.returncode}"
-    return f"exit code {proc.returncode}"
+def plant_kwargs(task):
+    from environments import ENV_REGISTRY
+    from environments.common.tiers import tier_env_kwargs
+
+    kwargs = tier_env_kwargs(task, "T0_nominal", ENV_REGISTRY[task][0])
+    if task == "rocket":
+        kwargs.update(benchmark_version="v1", variation="nominal", agent_hz=40)
+    return kwargs
 
 
-def _train_one(job, attempts=3):
-    """跑一次 (task, method, seed) 训练，子进程隔离防止 Genesis 崩溃传染。
-
-    失败自动重试：Genesis 偶发的中途崩溃（NaN/求解器异常）重跑通常可恢复。
-    attempts=3 + 30s 延迟，覆盖间歇性的 26s 段错误（连续两次同点崩溃的概率低）。
-    """
-    task, method, seed = job
-    out = OUT_ROOT / task / method / f"seed_{seed}"
-
-    # 已完成则跳过
-    if (out / "run.json").exists():
-        return
-
-    out.mkdir(parents=True, exist_ok=True)
-    t0 = time.perf_counter()
-
-    # BC 初始化：bc_ppo 复用同 task+seed 的共享 BC checkpoint
-    bc_dir = OUT_ROOT / task / "bc_shared" / f"seed_{seed}"
-    ckpt = bc_dir / "bc_checkpoint.pt"
-    bc_src = "None"
+def _train_one(task, method, seed, root, backend, smoke):
+    out = root / task / method / f"seed_{seed}"
+    if valid_training(out, task, method, seed):
+        config = read_json(out / "config.json")
+        if config["env_kwargs"] == plant_kwargs(task):
+            return
+    module = importlib.import_module(TRAIN_MODULES[task])
+    kwargs = dict(seed=seed, out_dir=out, backend=backend, performance=backend == "gpu",
+                  resume=False, clean=True, algo="ppo", env_kwargs=plant_kwargs(task),
+                  experiment_meta=training_id(task, method, seed), bc_warmstart=None)
+    if smoke:
+        kwargs.update(num_envs=16, updates=2, num_steps_per_env=8)
     if method == "bc_ppo":
-        from algorithms.warmstart.bc_warmstart import BC_DEFAULTS, bc_recipe_matches
+        # One consumer, so fit once in this job with the actual PPO gamma.
+        recipe = dict(steps=None, epochs=100, batch_size=8192, lr=1e-3, fit_critic=True)
+        if smoke:
+            recipe.update(epochs=1, batch_size=512)
+        kwargs["bc_warmstart"] = recipe
+    elif method == "residual_ppo":
+        from algorithms.baselines.baselines import build_baseline
+        from algorithms.residual.residual_env import ResidualVecEnv, zero_init_policy_output
 
-        recipe = _bc_recipe(task)
-        expected = {**BC_DEFAULTS, **recipe}
-        if ckpt.exists() and not bc_recipe_matches(str(ckpt), task, expected):
-            log(f"STALE {task}/seed_{seed}: BC recipe changed, refitting")
-            ckpt.unlink(missing_ok=True)
-            (bc_dir / (ckpt.name + ".recipe.json")).unlink(missing_ok=True)
-        if not ckpt.exists():
-            log(f"BC    {task}/seed_{seed}")
-            _run_bc_init(task, seed, bc_dir, ckpt)
-        bc_src = (
-            "{'steps': %r, 'epochs': %d, 'batch_size': %d, 'lr': %g,"
-            " 'fit_critic': %s, 'checkpoint': %r}"
-            % (recipe["steps"], recipe["epochs"], recipe["batch_size"],
-               recipe["lr"], recipe["fit_critic"], str(ckpt))
-        )
+        def wrap(env):
+            return ResidualVecEnv(env, build_baseline(task, env), residual_rho=0.05, task=task)
 
-    # 写临时 runner 脚本（每次尝试重写），避免 python -c 的引号嵌套问题
-    runner = OUT_ROOT / f"_tmp_runner_{task}_{method}_{seed}.py"
-    proc = None
-    for attempt in range(1, attempts + 1):
-        runner.write_text(_runner_template(task, method, seed, str(out), bc_src))
-        try:
-            proc = subprocess.run(
-                [sys.executable, str(runner)], cwd=_ROOT,
-                capture_output=True, text=True, timeout=None,
-            )
-        finally:
-            runner.unlink(missing_ok=True)
-        if proc.returncode == 0:
-            break
-        if attempt < attempts:
-            err = _proc_error(proc)
-            log(f"RETRY {task}/{method}/seed_{seed} (第{attempt}次失败: {err[:100]})")
-            time.sleep(30)  # 给 GPU/Genesis 状态一个冷却窗口，降低连续崩溃概率
+        kwargs.update(env_wrapper=wrap, runner_init_hook=zero_init_policy_output)
+    module.main(**kwargs)
+    if not valid_training(out, task, method, seed):
+        raise RuntimeError(f"missing or inconsistent training artifacts in {out}")
 
-    elapsed = time.perf_counter() - t0
-    if proc is None or proc.returncode != 0:
-        err = _proc_error(proc)
-        log(f"FAIL  {task}/{method}/seed_{seed} ({elapsed:.0f}s) {err[:150]}")
+
+def _evaluate(task, method, train_seed, seed, root, backend, smoke):
+    n = 8 if smoke else REPLICAS
+    if train_seed is None:
+        out = root / task / "baselines" / method / f"seed_{seed}"
+        out.mkdir(parents=True, exist_ok=True)
+        kwargs = plant_kwargs(task)
+        (out / "config.json").write_text(json.dumps(dict(env_kwargs=kwargs)), encoding="utf-8")
+        filename = "baseline.json" if method == "default" else f"baseline_{method}.json"
+        cmd = ["-m", "scripts.baseline_eval", task, "--domain-randomize", "saved"]
+        if method != "default":
+            cmd += ["--baseline", method]
+        expected = dict(variant=method, env_kwargs=kwargs)
     else:
-        log(f"DONE  {task}/{method}/seed_{seed} ({elapsed:.0f}s)")
+        out = root / task / method / f"seed_{train_seed}"
+        if not valid_training(out, task, method, train_seed):
+            raise RuntimeError(f"incomplete training in {out}")
+        filename = f"eval_seed_{seed}.json"
+        cmd = ["-m", "scripts.eval", task, "--report-name", filename]
+        if backend == "gpu":
+            cmd.append("--performance")
+        expected = dict(artifacts=read_json(out / "run.json")["artifacts"],
+                        experiment_meta=read_json(out / "config.json")["experiment_meta"],
+                        env_kwargs=read_json(out / "config.json")["env_kwargs"])
 
+    def ready():
+        return valid_report(read_json(out / filename), task, seed, n=n, expected=expected)
 
-def _run_bc_init(task, seed, bc_dir, ckpt):
-    """生成共享 BC 初始化 checkpoint（同 task+seed 的 bc_ppo 复用）。"""
-    bc_dir.mkdir(parents=True, exist_ok=True)
-    # 文件名按 task+seed 唯一：两个 worker 并发时不能写同一个临时脚本
-    script = OUT_ROOT / f"_tmp_bc_init_{task}_{seed}.py"
-    script.write_text(_bc_init_template(task, seed, str(bc_dir), str(ckpt)))
-    proc = subprocess.run(
-        [sys.executable, str(script)], cwd=_ROOT,
-        capture_output=True, text=True, timeout=3600,
-    )
-    script.unlink(missing_ok=True)
-    if proc.returncode != 0:
-        raise RuntimeError(f"BC init failed: {proc.stderr[-500:]}")
-
-
-def _bc_init_template(task, seed, bc_dir, ckpt):
-    """BC 初始化：调用训练模块的 main(updates=0)，只跑 BC 预热并保存 checkpoint。"""
-    recipe = _bc_recipe(task)
-    return (
-        "import sys; sys.path.insert(0, %r)\n"
-        "from %s import main\n"
-        "main(\n"
-        "    seed=%d,\n"
-        "    out_dir=%r,\n"
-        "    updates=0,\n"
-        "    clean=True,\n"
-        "    performance=True,\n"
-        "    bc_warmstart={\n"
-        "        'steps': %r, 'epochs': %d, 'batch_size': %d, 'lr': %g,\n"
-        "        'fit_critic': %s, 'save_checkpoint': %r,\n"
-        "    },\n"
-        ")\n"
-        % (
-            str(_ROOT), TRAIN_MODULES[task], seed, bc_dir,
-            recipe["steps"], recipe["epochs"], recipe["batch_size"],
-            recipe["lr"], recipe["fit_critic"], ckpt,
-        )
-    )
-
-
-def _runner_template(task, method, seed, out, bc_src):
-    """生成训练 runner 脚本（子进程隔离，异常写 stderr 便于定位）。"""
-    lines = [
-        "import sys, traceback",
-        "sys.path.insert(0, %r)" % str(_ROOT),
-        "from %s import main" % TRAIN_MODULES[task],
-        "",
-        "overrides = {",
-        "    'seed': %d," % seed,
-        "    'out_dir': %r," % out,
-        "    'bc_warmstart': %s," % bc_src,
-        "    'performance': True,",
-        "}",
-    ]
-    if method == "residual_ppo":
-        # 残差方法：外包基线控制器，actor 输出层零初始化（未训练时残差恒为 0）
-        lines += [
-            "from algorithms.baselines.baselines import build_baseline",
-            "from algorithms.residual.residual_env import ResidualVecEnv, zero_init_policy_output",
-            "",
-            "def _wrap(env, _task=%r):" % task,
-            "    return ResidualVecEnv(env, build_baseline(_task, env, None),",
-            "                         residual_rho=%g, task=_task)" % RESIDUAL_RHO,
-            "",
-            "overrides['env_wrapper'] = _wrap",
-            "overrides['runner_init_hook'] = zero_init_policy_output",
-        ]
-    lines += [
-        "",
-        "try:",
-        "    main(**overrides)",
-        "except BaseException:",
-        "    sys.stderr.write(traceback.format_exc())",
-        "    sys.stderr.flush()",
-        "    raise",
-    ]
-    return "\n".join(lines) + "\n"
-
-
-# --------------------------------------------------------------------------- #
-# 评估阶段
-# --------------------------------------------------------------------------- #
-def _eval_one(job):
-    """评估一个训练好的 checkpoint 在指定 eval seed 下的表现。"""
-    task, method, seed, eval_seed = job
-    run_dir = OUT_ROOT / task / method / f"seed_{seed}"
-    report = run_dir / f"eval_seed_{eval_seed}.json"
-    if report.exists():
+    if ready():
         return
-    cmd = [
-        sys.executable, str(_ROOT / "scripts" / "eval.py"),
-        task, "--out", str(run_dir), "--seed", str(eval_seed),
-        "--report-name", report.name,
-    ]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    if proc.returncode != 0:
-        log(f"FAIL  eval {task}/{method}/seed_{seed}@{eval_seed}")
+    cmd.extend(["--backend", backend, "--seed", str(seed), "--num-envs", str(n), "--out", str(out)])
+    subprocess.run([sys.executable, *cmd], cwd=_ROOT, check=True, stdout=subprocess.DEVNULL)
+    if not ready():
+        raise RuntimeError(f"invalid evaluation {out / filename}")
 
 
-# --------------------------------------------------------------------------- #
-# 基线阶段
-# --------------------------------------------------------------------------- #
-def _baseline_one(job):
-    """跑经典控制器基线（default + 2 变体）。"""
-    task, variant, eval_seed = job
-    name = variant or "default"
-    out = OUT_ROOT / task / "baselines" / name / f"seed_{eval_seed}"
-    expected = out / (f"baseline_{variant}.json" if variant else "baseline.json")
-    if expected.exists() or (out / "baseline.json").exists():
-        return
-    out.mkdir(parents=True, exist_ok=True)
-    # 基线使用与训练相同的环境配置（优先 ppo_scratch/seed_11，回退到任意已有训练 config.json）
-    src = OUT_ROOT / task / "ppo_scratch" / "seed_11" / "config.json"
-    if not src.exists():
-        cands = sorted((OUT_ROOT / task).glob("*/*/config.json"))
-        src = cands[0] if cands else src
-    if src.exists() and not (out / "config.json").exists():
-        shutil.copy(src, out / "config.json")
-    cmd = [
-        sys.executable, str(_ROOT / "scripts" / "baseline_eval.py"),
-        task, "--out", str(out), "--seed", str(eval_seed),
-        "--domain-randomize", "on",
-    ]
-    if variant:
-        cmd += ["--baseline", variant]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    if proc.returncode != 0:
-        log(f"FAIL  baseline {task}/{name}@{eval_seed}")
-
-
-def _baseline_variants(task):
-    from algorithms.baselines.baselines import BASELINE_VARIANTS, BUILDERS
-    default_cls = BUILDERS[task]
-    others = [n for n, c in BASELINE_VARIANTS.get(task, {}).items() if c is not default_cls]
-    return [None] + sorted(others)[:2]
-
-
-# --------------------------------------------------------------------------- #
-# 进程池
-# --------------------------------------------------------------------------- #
-def _run_pool(jobs, worker, workers):
-    if not jobs:
-        return
-    # spawn 上下文：每个子进程独立 CUDA 上下文，maxtasksperchild=1 避免状态泄漏
-    ctx = mp.get_context("spawn")
-    with ctx.Pool(processes=workers, maxtasksperchild=1) as pool:
-        for i, _ in enumerate(pool.imap_unordered(worker, jobs)):
-            if (i + 1) % 10 == 0 or i + 1 == len(jobs):
-                log(f"进度 {i + 1}/{len(jobs)}")
+def _run_job(job):
+    kind, *args = job
+    (_train_one if kind == "train" else _evaluate)(*args)
+    return f"{kind} {args[:3]}"
 
 
 def main():
-    parser = argparse.ArgumentParser(description="实验编排：训练+基线+评估")
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--phase", choices=("train", "eval", "baselines", "all"), default="all")
-    parser.add_argument("--tasks", nargs="*", default=TASKS, choices=TASKS)
-    parser.add_argument("--seeds", nargs="*", type=int, default=TRAIN_SEEDS)
-    parser.add_argument("--eval-seeds", nargs="*", type=int, default=EVAL_SEEDS)
-    parser.add_argument("--methods", nargs="*", default=METHODS, choices=METHODS)
-    parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument("--tasks", nargs="+", choices=TASKS)
+    parser.add_argument("--seeds", nargs="+", type=int)
+    parser.add_argument("--eval-seeds", nargs="+", type=int)
+    parser.add_argument("--methods", nargs="+", choices=METHODS, default=METHODS)
+    parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument("--backend", choices=["cpu", "gpu"])
+    parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--out-root", type=Path, default=OUT_ROOT)
     args = parser.parse_args()
-
-    # 2 workers 保持 GPU 利用率在 70-80%，避免 100% 满载
-    workers = min(args.workers, 3)
-
-    # --- 训练 ---
-    if args.phase in ("train", "all"):
-        jobs = [(t, m, s) for t in args.tasks for s in args.seeds for m in args.methods]
-        log(f"=== 训练阶段: {len(jobs)} runs, {workers} workers ===")
-        _run_pool(jobs, _train_one, workers)
-
-    # --- 基线 ---
-    if args.phase in ("baselines", "all"):
-        jobs = [(t, v, es) for t in args.tasks for v in _baseline_variants(t) for es in args.eval_seeds]
-        log(f"=== 基线阶段: {len(jobs)} runs ===")
-        _run_pool(jobs, _baseline_one, workers)
-
-    # --- 评估 ---
-    if args.phase in ("eval", "all"):
-        jobs = [
-            (t, m, s, es)
-            for t in args.tasks for s in args.seeds for m in args.methods for es in args.eval_seeds
-        ]
-        log(f"=== 评估阶段: {len(jobs)} runs ===")
-        _run_pool(jobs, _eval_one, workers)
-
-    log("=== 全部完成 ===")
+    tasks = args.tasks or (["docking"] if args.smoke else TASKS)
+    seeds = args.seeds or (TRAIN_SEEDS[:1] if args.smoke else TRAIN_SEEDS)
+    eval_seeds = args.eval_seeds or ([DEV_SEED] if args.smoke else EVAL_SEEDS)
+    if args.workers < 1 or any(len(set(v)) != len(v) for v in (tasks, seeds, eval_seeds, args.methods)):
+        parser.error("use positive worker counts and unique jobs")
+    if set(seeds) & (set(eval_seeds) | set(EVAL_SEEDS)) or (args.smoke and set(eval_seeds) & set(EVAL_SEEDS)):
+        parser.error("do not mix training, development, and held-out evaluation seeds")
+    root = args.out_root.resolve()
+    if args.smoke:
+        root = root / "smoke"
+    common = (root, args.backend or ("cpu" if args.smoke else "gpu"), args.smoke)
+    phases = {
+        "train": [("train", t, m, s, *common) for t in tasks for m in args.methods for s in seeds],
+        "baselines": [("baseline", t, "default", None, e, *common) for t in tasks for e in eval_seeds],
+        "eval": [("eval", t, m, s, e, *common) for t in tasks for m in args.methods
+                 for s in seeds for e in eval_seeds],
+    }
+    for stage, jobs in phases.items():
+        if args.phase not in (stage, "all"):
+            continue
+        with mp.get_context("spawn").Pool(args.workers, maxtasksperchild=1) as pool:
+            for i, msg in enumerate(pool.imap_unordered(_run_job, jobs), 1):
+                print(f"{i}/{len(jobs)} {msg}", flush=True)
 
 
 if __name__ == "__main__":

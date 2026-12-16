@@ -2,10 +2,13 @@
 
 import torch
 
+from scripts.protocol import VERSION
+
 
 class FirstEpisodes:
     def __init__(self, env):
         self.seen = torch.zeros(env.num_envs, device=env.device, dtype=torch.bool)
+        self.invalid = torch.zeros_like(self.seen)
         self.ep0 = env.completed_episodes.clone()
         self.ok0 = env.completed_successes.clone()
         self.ret0 = env.completed_returns.clone()
@@ -14,13 +17,16 @@ class FirstEpisodes:
         self.returns = torch.zeros_like(self.ret0)
         self.episodes_completed = torch.zeros_like(self.ep0)
         # per-replica metrics must be per-env tensors; scalar entries are
-        # global counters (quadx/fixedwing), tracked as run-wide deltas
+        # legacy global counters, tracked as run-wide deltas
         self.metrics = {
             k: torch.zeros_like(v) for k, v in self.metric0.items() if v.shape == self.ret0.shape
         }
         self.global_metrics = {
             k: torch.zeros_like(v) for k, v in self.metric0.items() if v.shape != self.ret0.shape
         }
+
+    def check_action(self, actions):
+        self.invalid |= ~self.seen & ~torch.isfinite(actions).all(-1)
 
     def update(self, env):
         """Refresh the per-replica first-episode stats (device ops only).
@@ -44,6 +50,8 @@ class FirstEpisodes:
         return bool(self.seen.all())
 
     def report(self):
+        if (self.invalid | ~self.returns.isfinite()).any():
+            raise ValueError("non-finite action or return in first episode")
         seen = self.seen.cpu().tolist()
         # Two bulk device->host copies instead of two scalar reads per replica
         # (1024 envs used to mean 2048 ``.item()`` synchronisations).
@@ -51,21 +59,19 @@ class FirstEpisodes:
         returns = self.returns.cpu().tolist()
         n = sum(seen)
         metrics = {k: v.cpu().tolist() for k, v in self.metrics.items()}
-        # Per-replica rows are kept lean: only success flag and episode return.
-        # The full per-metric breakdown is reported as the aggregate metric_counts
-        # below; storing all ~21 metric values per replica (x num_envs) bloats
-        # the saved report without adding information beyond the aggregate sums.
         rows = [
             dict(
                 replica=i,
                 complete=seen[i],
                 success=bool(success_flags[i]),
                 episode_return=returns[i],
+                metrics={k: v[i] for k, v in metrics.items()},
             )
             for i in range(len(seen))
         ]
         return dict(
             protocol="first_episode_per_replica",
+            protocol_version=VERSION,
             complete=all(seen),
             episodes_finished=n,
             episodes_expected=len(seen),

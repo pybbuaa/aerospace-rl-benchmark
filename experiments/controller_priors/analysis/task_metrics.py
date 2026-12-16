@@ -42,7 +42,7 @@ def init_accumulators(task, env, n):
 
 
 def accumulate(task, env, acc, *, obs, applied_action, nominal_action, active, done,
-               terminal_obs, dt_control):
+               terminal_obs, dt_control, post_obs=None, fuel_per_unit=None):
     """Vectorised update for the replicas whose first episode is still in flight."""
     act = applied_action.to(torch.float64)
     a = active.to(torch.float64)
@@ -54,46 +54,30 @@ def accumulate(task, env, acc, *, obs, applied_action, nominal_action, active, d
     if nominal_action is not None:
         nsat = (nominal_action.abs() >= 1.0 - 1e-6).any(-1).to(torch.float64)
         acc['nominal_sat_envsteps'] += nsat * a
+    term = terminal_obs.double()
+    post = torch.where(done[:, None], term, obs if post_obs is None else post_obs)
+    acc['terminal_obs'] = torch.where(done[:, None], term, acc['terminal_obs'])
+    acc['has_terminal'] |= done
     if task in ('docking', 'rendezvous'):
-        # Plant constants may be per-env tensors under domain randomization; a
-        # scalar conversion here would raise, so keep the per-env shape (the
-        # propellant sum is elementwise anyway) and only collapse when scalar.
-        def _const(name):
-            value = getattr(env, name)
-            return value.to(torch.float64) if torch.is_tensor(value) else float(value)
-
-        f_max = _const('f_max')
-        isp, g0 = _const('isp'), _const('g0')
-        acc['propellant_kg'] += (act.norm(dim=-1) * a) * f_max * dt_control / (isp * g0)
-        rng = obs[:, :3].norm(dim=-1)
-        acc['min_range_m'] = torch.minimum(acc['min_range_m'], torch.where(active, rng,
-                                                                          torch.full_like(rng, float('inf'))))
+        if fuel_per_unit is None:
+            fuel_per_unit = env.f_max * dt_control / (env.isp * env.g0)
+        acc['propellant_kg'] += act.norm(dim=-1) * a * fuel_per_unit
+        distance = post[:, :3].norm(dim=-1)
+        nearest = torch.minimum(obs[:, :3].norm(dim=-1), distance)
+        acc['min_range_m'] = torch.minimum(acc['min_range_m'], nearest.masked_fill(~active, float('inf')))
         if task == 'rendezvous':
-            inside = (rng < float(env.keep_out)).to(torch.float64)
-            acc['keepout_envsteps'] += inside * a
-        pred = done
-        if bool(pred.any()):
-            term = terminal_obs.to(torch.float64)
-            acc['terminal_range_m'] += torch.where(done, term[:, :3].norm(dim=-1), _z(env, rng.shape[-1]))
-            acc['terminal_speed_m_s'] += torch.where(done, term[:, 3:6].norm(dim=-1), _z(env, rng.shape[-1]))
-            acc['terminal_obs'] = torch.where(done[:, None], term, acc['terminal_obs'])
-            acc['has_terminal'] |= done
+            acc['keepout_envsteps'] += active & (distance < float(env.keep_out))
+        acc['terminal_range_m'] += torch.where(done, distance, 0.0)
+        acc['terminal_speed_m_s'] += torch.where(done, term[:, 3:6].norm(dim=-1), 0.0)
     elif task == 'satellite':
-        scale = float(env.action_scale)
-        rate = act * scale
-        acc['gimbal_rate_sq_integral'] += (rate ** 2).sum(-1) * a * dt_control
-        n_cmg = int(env.num_gimbals)
-        m_norm = obs[:, 10 + 3 * n_cmg]
+        rate = act * float(env.action_scale)
+        acc['gimbal_rate_sq_integral'] += rate.square().sum(-1) * a * dt_control
+        idx = 10 + 3 * int(env.num_gimbals)
+        m = torch.minimum(obs[:, idx], post[:, idx])
         acc['min_manipulability'] = torch.minimum(
-            acc['min_manipulability'], torch.where(active, m_norm, torch.full_like(m_norm, float('inf'))))
-        if bool(done.any()):
-            term = terminal_obs.to(torch.float64)
-            acc['terminal_attitude_error_rad'] += torch.where(done, term[:, 4:7].norm(dim=-1),
-                                                              _z(env, term.shape[0]))
-            acc['terminal_rate_rad_s'] += torch.where(done, term[:, 7:10].norm(dim=-1),
-                                                      _z(env, term.shape[0]))
-            acc['terminal_obs'] = torch.where(done[:, None], term, acc['terminal_obs'])
-            acc['has_terminal'] |= done
+            acc['min_manipulability'], m.masked_fill(~active, float('inf')))
+        acc['terminal_attitude_error_rad'] += torch.where(done, term[:, 4:7].norm(dim=-1), 0.0)
+        acc['terminal_rate_rad_s'] += torch.where(done, term[:, 7:10].norm(dim=-1), 0.0)
 
 
 def finalize(task, env, acc, *, dt_control):

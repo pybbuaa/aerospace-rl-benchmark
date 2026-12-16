@@ -79,52 +79,22 @@ python scripts/plot_diagnostics.py quadx --checkpoint results/quadx/checkpoint.p
 
 ## Benchmark 实验
 
-一条命令跑完整个协议——训练、经典基线与评估——覆盖全部 10 个任务。各阶段可断点续跑：已有 `run.json` / `eval_seed_*.json` / `baseline.json` 的 run 会被跳过。
+[0.2 版协议与验证范围](docs/verified.zh-CN.md)覆盖九个民用研究任务。以下命令先在 CPU 上跑对接小样本，再按相同初值配对汇总。开发结果保存到单独的目录。
 
-```bash
-# 全部阶段：训练 → 基线 → 评估（约 2-3 天，单卡）
-python scripts/run_experiment.py
+~~~bash
+python -m scripts.run_experiment --smoke
+python -m scripts.aggregate_5seed --smoke
+~~~
 
-# 只跑某一阶段
-python scripts/run_experiment.py --phase train        # 150 次训练
-python scripts/run_experiment.py --phase baselines    # 经典控制器基线
-python scripts/run_experiment.py --phase eval         # 评估所有 checkpoint
+正式实验使用任务内固定 PPO 预算，包含从头训练、BC 暖启动、残差 PPO 和默认经典控制器。每个学习方法用 5 个训练种子，每个最终检查点在 5 个评估种子上各跑 1024 个副本。省略下方的任务筛选会启动九个任务，合计 135 次训练。
 
-# 只跑部分任务/种子
-python scripts/run_experiment.py --tasks quadx missile --seeds 11 22
-```
+~~~bash
+python -m scripts.run_experiment --tasks docking --backend gpu
+python -m scripts.aggregate_5seed --tasks docking
+python -m scripts.benchmark_space
+~~~
 
-**实验矩阵**（公平对比：除被测变量外超参完全一致）
-
-| 维度 | 值 |
-|---|---|
-| 方法 | `ppo_scratch` · `bc_ppo`（BC 热启动） · `residual_ppo`（ρ=0.05） |
-| 训练种子 | 11, 22, 33, 44, 55 |
-| 评估种子 | 1011, 1022, 1033, 1044, 1055 |
-| 并行 | 3 workers（单卡最优，再多只增 CPU 开销） |
-| 输出 | `results/5seed/<task>/<method>/seed_<s>/` |
-
-**产物说明**（每个 run 目录）
-
-| 文件 | 内容 |
-|---|---|
-| `run.json` | 训练成本（transitions、墙钟时间、成功率） |
-| `eval_seed_<n>.json` | 某评估种子下的成功率、回报等指标 |
-| `checkpoint.pt` | 最终策略权重 |
-| `config.json` | 环境与训练配置（用于复现实验） |
-
-训练完成后生成汇总报告：
-
-```bash
-python scripts/aggregate_5seed.py
-# → results/5seed/summary.json  +  results/5seed/report.md
-```
-
-> **后台运行**：训练耗时长，建议用 `setsid` 脱离终端，避免会话断开中断：
-> ```bash
-> setsid python scripts/run_experiment.py > results/5seed/run.log 2>&1 &
-> ```
-> 日志只记录关键事件（开始/完成/失败/进度），不保存子进程训练输出。
+结果位于 `results/verified/`。只有完整且校验通过的产物才会复用。旧表格和旧报告对应历史协议，不能与新结果合并。
 
 ## CUDA 加速
 
@@ -145,22 +115,9 @@ python scripts/eval.py rocket --performance --out results/cuda_rocket
 
 这些选项默认关闭；不受支持的 PPO 配置沿用上游更新实现。
 
-### 执行层
+### 性能测量
 
-`performance=True` 时，环境步进由少量 CUDA Graph 重放完成（`algorithms/performance.py`）：
-
-1. **Genesis 性能模式。** Genesis 编译针对场景特化的静态数组内核；对这些单刚体（6 自由度）飞行器，接触求解改用单内核的 *monolith* 牛顿分支。通用内核固定使用 *decomposed* 分支，其迭代循环在 SM 9.0 以下的 GPU（RTX 30/40 系列）上由主机驱动、每次迭代同步一次。两个分支使用同一物理问题和求解容差，但求解路径不同，可能产生浮点差异；完整轨迹与训练行为的等价性不能仅由容差相同推出。
-2. **含 Genesis 内核的整子步图。** Quadrants 内核与 Torch 运算录入同一张 CUDA Graph：捕获期间把 Quadrants 自身的图发射改为普通发射，保留其主机参数缓冲所在的启动上下文，并按 Genesis 自身的节奏重放其周期性错误检查与主机步数计数。
-3. **分段步进图。** 每次 `env.step` 在主机决策点（暂停恢复、重置、回合日志）处拆分为原地更新持久缓冲的分段（`_step_begin`、`_control_step`、`_step_end`、`_reset_replicas`；航天器任务为 `_step_core`），每段重放为一张图。捕获前会审计第二次预热与捕获本身：整数计数器被重放，其他主机状态变化（张量属性被替换而非原地更新）会让该分段保持即时执行并给出提示，而不会重放过期状态。
-4. **可选的算子融合**（`AEROSPACE_FUSE=1`）。Inductor 将逐元素的动力学、控制、观测与积分运算融合为 Triton 内核，再由分段图录制。融合会合并乘加并可能重排归约（float32 舍入差异），并在启动时增加一次性编译。
-
-| 环境变量 | 默认 | 作用 |
-| --- | --- | --- |
-| `AEROSPACE_GENESIS_PERFORMANCE` | `1` | `0` 保留 Genesis 通用内核（与此前逐位一致；第 2、3 层退回仅含 Torch 的分段） |
-| `AEROSPACE_NATIVE_CAPTURE` | `1` | `0` 将 Genesis 调用留在 CUDA Graph 之外 |
-| `AEROSPACE_SEGMENT_GRAPHS` | `1` | `0` 关闭分段步进图 |
-| `AEROSPACE_FUSE` | `0` | `1` 开启算子融合（第 4 层） |
-| `AEROSPACE_SEGMENT_DEBUG` | `0` | `1` 报告分段重新预热的原因 |
+四个纯张量航天任务将积分器录入 CUDA 图。复位和统计留在图外。大气环境可用的加速路径取决于 Genesis 后端。用 `python -m scripts.benchmark_space` 检查预热耗时、重放次数、峰值显存和稳态步进中位数。训练另计推理、采样和梯度更新。
 
 ## 任务概览
 

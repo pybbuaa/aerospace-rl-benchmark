@@ -315,11 +315,14 @@ def test_realism_version_in_cfg():
 def test_terminal_observation_uses_sensor_pipeline():
     env = FixedwingWaypointsEnv(num_envs=2, backend="cpu", seed=7, aero="realistic")
     try:
-        obs = env.get_observations()
-        env.step(torch.zeros(2, 4))
-        terminal = env.extras["terminal_observations"]["policy"]
-        assert torch.allclose(terminal, env.obs_buf)
-        assert not torch.allclose(terminal, env._observation)
+        env.count[0] = env.max_steps - 1
+        delayed = env._sensor._delay.clone()
+        obs, _, _, _, info = env.step(torch.zeros(2, 4))
+        assert info["time_outs"].tolist() == [True, False]
+        terminal = info["terminal_observations"]["policy"]
+        torch.testing.assert_close(terminal[0], delayed[0])
+        assert not torch.allclose(terminal[0], obs["policy"][0])
+        torch.testing.assert_close(obs["policy"][1], delayed[1])
     finally:
         env.close()
 

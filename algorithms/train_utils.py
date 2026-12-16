@@ -15,7 +15,6 @@ under test.
 import copy
 import json
 import math
-import shutil
 import time
 from pathlib import Path
 
@@ -410,20 +409,21 @@ def run_training(
     root = Path(__file__).resolve().parents[1]  # repo root (this file: algorithms/train_utils.py)
     out = Path(out_dir) if out_dir is not None else root / "results" / task
     out.mkdir(parents=True, exist_ok=True)
+    previous_models = set(out.glob("model_*.pt"))
     if not resume and clean:
-        # fresh run: drop stale models, tensorboard events and reports
-        for p in list(out.glob("model_*.pt")) + [
-            out / "checkpoint.pt",
-            out / "run.json",
-            out / "config.json",
-            out / "params",
-        ]:
-            if p.is_dir():
-                shutil.rmtree(p)
-            elif p.exists():
-                p.unlink()
-        for p in out.glob("events.out.tfevents.*"):
-            p.unlink()
+        # Keep existing artifacts recoverable, including a caller's params directory.
+        existing = [p for p in out.iterdir() if (
+            p.name in {"checkpoint.pt", "run.json", "config.json", "params"}
+            or p.match("model_*.pt") or p.match("events.out.tfevents.*")
+            or p.match("eval*.json")
+        )]
+        if existing:
+            import tempfile
+
+            archive = Path(tempfile.mkdtemp(prefix="previous-", dir=out))
+            for artifact in existing:
+                artifact.rename(archive / artifact.name)
+            previous_models.clear()
 
     env_kwargs = dict(env_kwargs or {})
     # A saved rocket contract pins the physical variation and policy rate.
@@ -465,10 +465,14 @@ def run_training(
     else:
         raise ValueError(f"unknown algo {algo!r} (expected 'ppo' or 'flash_sac')")
     if resume:
-        cands = sorted(out.glob("model_*.pt"), key=lambda p: int(p.stem.split("_")[1]))
+        cands = sorted((p for p in previous_models if p.stem[6:].isdigit()),
+                       key=lambda p: int(p.stem[6:]))
         ckpt = cands[-1] if cands else out / "checkpoint.pt"
         if ckpt.exists():
-            runner.load(str(ckpt))
+            if algo == "flash_sac":
+                runner.load(str(ckpt), load_optimizer=True)
+            else:
+                runner.load(str(ckpt))
             print(f"resumed from {ckpt}", flush=True)
             resumed = True
         else:
@@ -484,6 +488,8 @@ def run_training(
         if hook_info:
             experiment_meta = dict(experiment_meta or {})
             experiment_meta["runner_init_hook"] = hook_info
+    cfg["train_seed"] = seed
+    cfg["task_name"] = task
     cfg["env_kwargs"] = dict(env_kwargs)
     cfg["env_kwargs"].update(getattr(env, "benchmark_env_kwargs", {}))
     if "benchmark" in env.cfg:
@@ -492,13 +498,11 @@ def run_training(
         cfg.update(copy.deepcopy(extra_config))
     if experiment_meta:
         cfg["experiment_meta"] = copy.deepcopy(experiment_meta)
-    if hasattr(env, "physics_limits"):
-        cfg["residual"] = {
-            "controller": getattr(env, "teacher_identity", None),
-            "controller_design": getattr(env, "controller_design", {}),
-            "variant": getattr(env, "variant", None),
-            "authority": env.physics_limits(),
-        }
+    def sync_residual_config():
+        if hasattr(env, "checkpoint_config"):
+            cfg["residual"] = {**(cfg.get("residual") or {}), **env.checkpoint_config()}
+
+    sync_residual_config()
     # Persist the contract before training, including interrupted runs.
     (out / "config.json").write_text(json.dumps(cfg, indent=2))
     _init_seconds = time.perf_counter() - _t0
@@ -1120,8 +1124,9 @@ def run_training(
     _save_runner(runner, out / "checkpoint.pt")
     # keep results concise: drop periodic mid-training checkpoints, only the
     # final checkpoint.pt stays (PPO/rsl_rl saves model_{it}.pt along the way)
-    for p in out.glob("model_*.pt"):
-        p.unlink()
+    for p in set(out.glob("model_*.pt")) - previous_models:
+        if p.stem[6:].isdigit():
+            p.unlink()
 
     # Phase breakdown of the wall clock (seconds).  ``reset_seconds`` is a
     # subset of ``sampling_seconds`` (resets run inside env.step()), not an
@@ -1147,6 +1152,8 @@ def run_training(
 
     report = {
         "task": env.cfg,
+        "train_seed": seed,
+        "task_name": task,
         "device": str(env.device),
         "updates": updates,
         "algo": algo,
@@ -1197,14 +1204,20 @@ def run_training(
     run_json = dict(report)
     run_json["completed_episodes"] = int(sum(report["completed_episodes"]))
     run_json["completed_successes"] = int(sum(report["completed_successes"]))
-    (out / "run.json").write_text(json.dumps(run_json, indent=2))
     cfg["env_kwargs"] = dict(env_kwargs) if env_kwargs else {}
     cfg["env_kwargs"].update(getattr(env, "benchmark_env_kwargs", {}))
     if "benchmark" in env.cfg:
         cfg["benchmark"] = env.cfg["benchmark"]
     if isinstance(bc_warmstart, dict):
         cfg["bc_warmstart"] = bc_warmstart
+    sync_residual_config()
     (out / "config.json").write_text(json.dumps(cfg, indent=2))
+    # Write the completion marker last. A partial run cannot be reused as finished.
+    from scripts.protocol import artifacts
+
+    run_json.update(complete=True, artifacts=artifacts(out))
+    (out / "run.json").write_text(json.dumps(run_json, indent=2))
+
     print(json.dumps(report, indent=2), flush=True)
     env.close()
     return report

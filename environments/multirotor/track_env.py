@@ -351,7 +351,7 @@ class QuadXTrackEnv(BaseEnv, ResidualActionMixin):
             "range_loss_steps",
             "occlusion_steps",
         )
-        self.completed_metrics = {k: torch.zeros((), device=d, dtype=COMPUTE_DTYPE) for k in keys}
+        self.completed_metrics = {k: zeros(num_envs) for k in keys}
 
         self._seed = seed
         self.extras = dict()
@@ -509,10 +509,7 @@ class QuadXTrackEnv(BaseEnv, ResidualActionMixin):
         reset) into segments that update persistent buffers in place, so an
         execution backend may replay each segment as one CUDA graph.
         """
-        if actions.device != torch.device(self.device):
-            raise ValueError(
-                "Actions must already be on env.device; implicit host/device copies are disabled"
-            )
+        self._validate_actions(actions)
         actions = self._residual_input(actions)
         self._step_begin(actions)
         for i in range(self.inner_steps):
@@ -530,39 +527,28 @@ class QuadXTrackEnv(BaseEnv, ResidualActionMixin):
         self.extras["terminal_observations"] = self._terminal_obs_td
 
         done_any = bool(done.any())
-        # Boolean-indexed means over the finishing replicas (kept eager: a
-        # masked full-width sum would reorder these float reductions).
         if done_any:
             n = done.sum().clamp_min(1)
-            steps = self.count[done].to(COMPUTE_DTYPE).clamp_min(1)
-            self.completed_metrics["visible_fraction"] += (self.ep_visible[done] / steps).sum()
-            self.completed_metrics["lost_seconds"] += (self.ep_invisible[done] * self.dt).sum()
-            self.completed_metrics["max_dropout_seconds"] += self.ep_max_dropout[done].sum()
-            self.completed_metrics["track_error"] += (
-                self.ep_ref_err[done] / self.ep_visible_steps[done].clamp_min(1)
-            ).sum()
-            self.completed_metrics["flight_distance"] += self.ep_path[done].sum()
-            self.completed_metrics["collisions"] += (done & self.collision).to(COMPUTE_DTYPE).sum()
-            self.completed_metrics["out_of_bounds"] += (
-                (done & self.out_of_bounds).to(COMPUTE_DTYPE).sum()
+            values = dict(
+                visible_fraction=self.ep_visible / self.count.clamp_min(1),
+                lost_seconds=self.ep_invisible * self.dt,
+                max_dropout_seconds=self.ep_max_dropout,
+                track_error=self.ep_ref_err / self.ep_visible_steps.clamp_min(1),
+                flight_distance=self.ep_path,
+                collisions=self.collision,
+                out_of_bounds=self.out_of_bounds,
+                timeouts=self.truncated & ~self.complete,
+                fov_loss_steps=self.ep_fov_loss,
+                range_loss_steps=self.ep_range_loss,
+                occlusion_steps=self.ep_occlusion,
             )
-            self.completed_metrics["timeouts"] += (
-                (done & self.truncated & ~self.complete).to(COMPUTE_DTYPE).sum()
-            )
-            self.completed_metrics["fov_loss_steps"] += self.ep_fov_loss[done].sum()
-            self.completed_metrics["range_loss_steps"] += self.ep_range_loss[done].sum()
-            self.completed_metrics["occlusion_steps"] += self.ep_occlusion[done].sum()
-            self.extras["episode"] = {
-                "success_rate": (done & self.complete).to(COMPUTE_DTYPE).sum() / n,
-                "visible_fraction": (self.ep_visible[done] / steps).mean(),
-                "lost_seconds": (self.ep_invisible[done] * self.dt).mean(),
-                "max_dropout_seconds": self.ep_max_dropout[done].mean(),
-                "track_error": (
-                    self.ep_ref_err[done] / self.ep_visible_steps[done].clamp_min(1)
-                ).mean(),
-                "flight_distance": self.ep_path[done].mean(),
-                "collision_rate": (done & self.collision).to(COMPUTE_DTYPE).sum() / n,
-            }
+            stats = {"success_rate": (done & self.complete).sum() / n}
+            for key, value in values.items():
+                finished = torch.where(done, value, 0.0)
+                self.completed_metrics[key] += finished
+                stats[key] = finished.sum() / n
+            stats["collision_rate"] = stats.pop("collisions")
+            self.extras["episode"] = stats
         else:
             self.extras.pop("episode", None)
 
@@ -682,7 +668,8 @@ class QuadXTrackEnv(BaseEnv, ResidualActionMixin):
         self.completed_successes += (done & self.complete).to(torch.long)
         term_out, trunc_out = self.terminated.clone(), self.truncated.clone()
 
-        time_outs = self.truncated & ~self.terminated
+        # Visibility over the fixed mission window is a terminal objective.
+        time_outs = torch.zeros_like(done)
         self._cache_terminal_observations()
         return term_out, trunc_out, done, time_outs
 

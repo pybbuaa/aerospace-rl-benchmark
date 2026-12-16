@@ -2,10 +2,10 @@
 
 What this script does
 ---------------------
-1. Iterates over trained checkpoints in `results/5seed/<task>/<method>/seed_<s>/`
+1. Iterates over trained checkpoints in `results/verified/<task>/<method>/seed_<s>/`
    (or a custom `--results-root`) and evaluates each final checkpoint
    deterministically (`deterministic=True`) on the frozen held-out seed set
-   `[1011, 1022, 1033, 1044, 1055]`.
+   `[5011, 5022, 5033, 5044, 5055]`.
 2. Records per-seed and aggregated control-quality telemetry:
      - `success_rate`, `return_mean`, `violation_rate`
      - `action_smoothness_l2`: mean ||a_t - a_{t-1}||_2 over active steps
@@ -14,8 +14,8 @@ What this script does
        `visibility_fraction`, `gimbal_rate_energy`, `mean_episode_seconds`)
 3. Optionally invokes `scripts/plot_diagnostics.py <task> --checkpoint <ckpt> --compare --pdf`
    for representative seeds of `rocket`, `satellite`, and `docking`, saving
-   paired RL-vs-classical trajectory PDFs into `results/5seed/diagnostics_compare/`.
-4. Writes the unified ICML JSON artifact `results/5seed/control_quality.json`.
+   paired RL-vs-classical trajectory PDFs into `results/verified/diagnostics_compare/`.
+4. Writes the unified ICML JSON artifact `results/verified/control_quality.json`.
 
 Usage
 -----
@@ -26,11 +26,9 @@ Usage
 from __future__ import annotations
 
 import argparse
-import copy
 import json
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 
@@ -41,8 +39,7 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from algorithms.baselines.baselines import build_baseline
-from algorithms.residual.residual_env import ResidualVecEnv
-from algorithms.train_utils import RslVecEnv, build_cfg
+from scripts.policy_loader import load_checkpoint_policy as _load_checkpoint_policy
 from environments.common.tiers import tier_env_kwargs
 from scripts._icml_common import (
     ALL_10_TASKS,
@@ -55,48 +52,8 @@ from scripts._icml_common import (
     write_json,
 )
 
-DEFAULT_METHODS = ["ppo_scratch", "bc_ppo", "bc_ppo_stable", "residual_ppo"]
+DEFAULT_METHODS = ["ppo_scratch", "bc_ppo", "residual_ppo"]
 COMPARE_TASKS = ("rocket", "satellite", "docking")
-
-
-def _load_checkpoint_policy(task: str, env, ckpt_path: Path, cfg: dict):
-    """Build a deterministic inference callable from a saved rsl-rl checkpoint."""
-    from rsl_rl.runners import OnPolicyRunner
-
-    residual_cfg = cfg.get("residual")
-    if isinstance(residual_cfg, dict) and residual_cfg.get("enabled", True):
-        controller = build_baseline(
-            task, env, residual_cfg.get("variant"), design=residual_cfg.get("controller_design")
-        )
-        rho = residual_cfg.get("residual_rho", cfg.get("residual_rho", 0.05))
-        squash = residual_cfg.get("residual_squash", cfg.get("residual_squash", "tanh"))
-        env = ResidualVecEnv(
-            env,
-            controller,
-            residual_rho=rho if isinstance(rho, (list, tuple)) else float(rho),
-            residual_squash=squash,
-            task=task,
-        )
-
-    if cfg.get("algo") == "flash_sac" or ("actor" in cfg and "algorithm" in cfg):
-        train_cfg = copy.deepcopy(cfg)
-    else:
-        train_cfg = build_cfg()
-
-    vec_env = RslVecEnv(env)
-    tb_dir = tempfile.TemporaryDirectory(prefix="cq_tb_")
-    if cfg.get("algo") == "flash_sac":
-        from algorithms.flash_sac import FlashSACRunner
-
-        runner = FlashSACRunner(vec_env, train_cfg, log_dir=tb_dir.name, device=str(env.device))
-        runner.load(str(ckpt_path), map_location=str(env.device))
-        policy = runner.get_inference_policy(device=str(env.device))
-    else:
-        runner = OnPolicyRunner(vec_env, train_cfg, log_dir=tb_dir.name, device=str(env.device))
-        runner.load(str(ckpt_path), map_location=str(env.device))
-        runner.alg.actor.eval()
-        policy = runner.get_inference_policy(device=str(env.device))
-    return env, policy, tb_dir
 
 
 def _eval_one_checkpoint(
@@ -110,7 +67,7 @@ def _eval_one_checkpoint(
 ) -> dict:
     """Evaluate one checkpoint across all `eval_seeds` and average its telemetry."""
     env_cls = _resolve_env_cls(task)
-    env_kw = tier_env_kwargs(task, tier, env_cls)
+    env_kw = {**cfg.get("env_kwargs", {}), **tier_env_kwargs(task, tier, env_cls)}
     per_eval = []
     for es in eval_seeds:
         torch.manual_seed(es)
@@ -118,8 +75,7 @@ def _eval_one_checkpoint(
         tb_dir = None
         try:
             env, policy, tb_dir = _load_checkpoint_policy(task, env, ckpt_path, cfg)
-            reset_fn = getattr(env, "reset_idx", None) if isinstance(env, ResidualVecEnv) else None
-            m = evaluate_policy_telemetry(task, env, policy, reset_fn=reset_fn)
+            m = evaluate_policy_telemetry(task, env, policy)
             m["eval_seed"] = int(es)
             per_eval.append(m)
         finally:
@@ -134,6 +90,7 @@ def _eval_one_checkpoint(
         "violation_rate": agg["violation_rate_mean"],
         "action_smoothness_l2": agg["action_smoothness_l2_mean"],
         "saturation_fraction": agg["saturation_fraction_mean"],
+        "saturation_fraction_95": agg["saturation_fraction_95_mean"],
         "physical_metrics": agg["physical_metrics"],
     }
 
@@ -173,9 +130,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="E2: Control-quality telemetry and paired trajectory overlays."
     )
-    parser.add_argument("--results-root", type=Path, default=_ROOT / "results" / "5seed")
+    parser.add_argument("--results-root", type=Path, default=_ROOT / "results" / "verified")
     parser.add_argument(
-        "--out", type=Path, default=_ROOT / "results" / "5seed" / "control_quality.json"
+        "--out", type=Path, default=_ROOT / "results" / "verified" / "control_quality.json"
     )
     parser.add_argument("--tasks", nargs="*", default=ALL_10_TASKS, choices=ALL_10_TASKS)
     parser.add_argument("--methods", nargs="*", default=DEFAULT_METHODS)

@@ -4,7 +4,7 @@
 
 ## 1. 概述
 
-交会任务复现 SpaceGym 近距操作套件（Supreeth & Mehta，CVPR 2026 AI4Space Workshop，第 3.2 节）的中距逼近基准。追踪器初始距目标 1000–1500 m（目标在 400 km 圆轨道），须在避开 5 m 半径禁飞球、留在 2000 m 内、并遵守 4 kg 推进剂预算的条件下，接近到 10 m 以内且终端相对速度低于 0.5 m/s。相对运动在目标 LVLH 系下遵循 CWH 线性化方程，以 1 s 固定步长辛 Euler 积分；环境完全张量化（无引擎）。
+交会任务复现 SpaceGym 近距操作套件（Supreeth & Mehta，CVPR 2026 AI4Space Workshop，第 3.2 节）的中距逼近基准。追踪器初始距目标 1000–1500 m（目标在 400 km 圆轨道），须在避开 5 m 半径禁飞球、留在 2000 m 内、并遵守 4 kg 推进剂预算的条件下，接近到 10 m 以内且终端相对速度低于 0.5 m/s。相对运动在目标 LVLH 系下遵循 CWH 线性化方程，按 1 s 决策周期做零阶保持精确离散化；环境完全张量化（无引擎）。
 
 ## 2. 符号
 
@@ -29,23 +29,16 @@ LVLH 系以目标为原点：$x$ 径向向外，$y$ 沿迹，$z$ 交轨。
 \ddot{y} &= -2n\dot{x} + F_{y}/m, \tag{1b}\\
 \ddot{z} &= -n^{2}z + F_{z}/m. \tag{1c}
 \end{align}
-记 $G=\mathrm{diag}(3n^{2},0,-n^{2})$、$H=\big[\begin{smallmatrix}0&2n&0\\-2n&0&0\\0&0&0\end{smallmatrix}\big]$，$\dot v=Gp+Hv+F/m$。积分器为参考论文的辛 Euler 格式（Algorithm 1），先更新速度：
-\begin{align}
-v_{t+1} &= v_t + \Delta t(G p_t + H v_t + F_t/m), \tag{2a}\\
-p_{t+1} &= p_t + \Delta t\,v_{t+1}. \tag{2b}
-\end{align}
-等价地，堆叠状态 $s=(p,v)$ 的一步为线性映射
+记 $G=\mathrm{diag}(3n^{2},0,-n^{2})$、$H=\big[\begin{smallmatrix}0&2n&0\\-2n&0&0\\0&0&0\end{smallmatrix}\big]$，$\dot v=Gp+Hv+F/m$。令 $s=(p,v)$，加速度输入 $u=F/m$。在一个控制周期内固定推力，使用 float64 状态和矩阵指数。
 \begin{equation}
-\begin{bmatrix}p_{t+1}\\ v_{t+1}\end{bmatrix}
-=
-\underbrace{\begin{bmatrix}I+\Delta t^{2}G & \Delta t(I+\Delta t H)\\
-\Delta t\,G & I+\Delta t\,H\end{bmatrix}}_{A_d}
-\begin{bmatrix}p_t\\ v_t\end{bmatrix}
-+
-\underbrace{\frac{1}{m}\begin{bmatrix}\Delta t^{2}I\\ \Delta t\,I\end{bmatrix}}_{B_d}F_t ,
-\tag{3}
+A=\begin{bmatrix}0&I\\G&H\end{bmatrix},\quad B=\begin{bmatrix}0\\I\end{bmatrix},
+\quad \begin{bmatrix}A_d&B_d\\0&I\end{bmatrix}=
+\exp\left(\Delta t\begin{bmatrix}A&B\\0&0\end{bmatrix}\right). \tag{2}
 \end{equation}
-$\Delta t=1$ s。推进剂实时累计到每副本燃料计数器 $f_t$：
+\begin{equation}
+s_{t+1}=A_d s_t+B_d u_t. \tag{3}
+\end{equation}
+其中 $\Delta t=1$ s。推进剂实时累计到每副本燃料计数器 $f_t$：
 \begin{equation}
 \Delta f_t=\frac{\lVert F_t\rVert\,\Delta t}{I_{sp} g_0},\qquad g_0=9.80665\ \mathrm{m/s^2}. \tag{4}
 \end{equation}

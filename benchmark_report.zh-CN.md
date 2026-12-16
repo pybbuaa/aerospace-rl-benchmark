@@ -1,3 +1,5 @@
+> **历史版本**　本文保留旧实验的参数与结果。0.2 版的传播模型、评分、种子和复现命令见[现行协议](docs/verified.zh-CN.md)。
+
 # AerospaceRL Benchmark 技术报告
 
 **简体中文** · [English](benchmark_report.md)

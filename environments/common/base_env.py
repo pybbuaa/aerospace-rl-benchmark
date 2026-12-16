@@ -102,6 +102,26 @@ class BaseEnv:
         self._terminal_obs.copy_(source)
         self.extras["terminal_observations"] = self._terminal_obs_td
 
+    @property
+    def num_obs(self):
+        """Width of the policy vector after reset."""
+        return self.obs_buf.shape[-1]
+
+    @property
+    def control_dt(self):
+        """Seconds between decisions, independent of physics substeps."""
+        return 1.0 / self.agent_hz if hasattr(self, "agent_hz") else self.dt
+
+    def _validate_actions(self, actions):
+        # Metadata checks only. Do not synchronize CUDA to inspect values here.
+        expected = (self.num_envs, self.num_actions)
+        if not isinstance(actions, torch.Tensor) or not actions.is_floating_point():
+            raise TypeError("actions must be a floating-point tensor")
+        if actions.shape != expected:
+            raise ValueError(f"expected actions {expected}, got {tuple(actions.shape)}")
+        if actions.device != torch.device(self.device):
+            raise ValueError("actions must already be on env.device")
+
     # -- space descriptors (policy-facing action space is uniform) ----------
     @property
     def action_space(self) -> Box:

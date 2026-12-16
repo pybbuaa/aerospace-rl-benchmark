@@ -35,7 +35,9 @@ from environments.common.dynamics import COMPUTE_DTYPE, euler, inverse_rotate
 from algorithms.baselines.baselines import FixedwingAutopilotBaseline
 from environments.common.residual import ResidualActionMixin
 from environments.common.base_env import BaseEnv
+from environments.common.waypoints import record_waypoint_events, waypoint_stats
 from environments.common.domain_randomization import (
+    realistic_ranges,
     apply_static_perturbation,
     apply_staged_domain_randomization,
     resolve_domain_randomize,
@@ -218,10 +220,8 @@ class FixedwingWaypointsEnv(BaseEnv, ResidualActionMixin):
         self.completed_episodes = torch.zeros_like(self.episode_length_buf)
         self.completed_successes = torch.zeros_like(self.episode_length_buf)
         self.completed_metrics = {
-            "waypoints_reached": torch.zeros((), device=self.device, dtype=COMPUTE_DTYPE),
-            "crashes": torch.zeros((), device=self.device, dtype=COMPUTE_DTYPE),
-            "out_of_bounds": torch.zeros((), device=self.device, dtype=COMPUTE_DTYPE),
-            "timeouts": torch.zeros((), device=self.device, dtype=COMPUTE_DTYPE),
+            k: torch.zeros_like(self.returns)
+            for k in ("waypoints_reached", "crashes", "out_of_bounds", "timeouts")
         }
 
         self._seed = seed
@@ -235,30 +235,7 @@ class FixedwingWaypointsEnv(BaseEnv, ResidualActionMixin):
         self._dr_counter = 0
         default_dr = self.DEFAULT_DOMAIN_RANDOMIZE
         if self.plant.realistic:
-            # Sensor quality, CG offset and inertia spread are realism-only
-            # mismatches; keeping them out of the legacy table preserves the
-            # published benchmark contract.
-            default_dr = dict(default_dr)
-            default_dr.update(
-                {
-                    "sensor": (0.8, 1.2),
-                    "cg": (0.9, 1.1),
-                    "cg_y": (0.9, 1.1),
-                    "cg_z": (0.9, 1.1),
-                    "inertia": (0.9, 1.1),
-                    "inertia_x": (0.9, 1.1),
-                    "inertia_y": (0.9, 1.1),
-                    "inertia_z": (0.9, 1.1),
-                    "cl_alpha": (0.92, 1.08),
-                    "cd0": (0.85, 1.15),
-                    "stall": (0.90, 1.10),
-                    "oswald": (0.95, 1.05),
-                    "actuator_deadband": (0.50, 2.0),
-                    "actuator_backlash": (0.50, 2.0),
-                    "actuator_asymmetry": (0.70, 1.30),
-                    "actuator_delay": (0.0, 2.0),
-                }
-            )
+            default_dr = realistic_ranges(default_dr)
         self._domain_randomize = resolve_domain_randomize(domain_randomize, default_dr)
         self.cfg["domain_randomize"] = (
             dict(self._domain_randomize) if self._domain_randomize else None
@@ -332,10 +309,7 @@ class FixedwingWaypointsEnv(BaseEnv, ResidualActionMixin):
         reset) into segments that update persistent buffers in place, so an
         execution backend may replay each segment as one CUDA graph.
         """
-        if actions.device != torch.device(self.device):
-            raise ValueError(
-                "Actions must already be on env.device; implicit host/device copies are disabled"
-            )
+        self._validate_actions(actions)
         actions = self._residual_input(actions)
         self._step_begin(actions)
         for i in range(self.inner_steps):
@@ -395,20 +369,7 @@ class FixedwingWaypointsEnv(BaseEnv, ResidualActionMixin):
         for _ in range(self.plant.physics_per_control):
             self.plant.physics_step(self._command, active, restore=restore)
         p, _, v, wb, vb = self._observe(active)
-        collision = self.plant.ground_contact
-        bounds = p.norm(dim=-1) > 100
-        reached = self.new_distance < CAPTURE_RADIUS
-        self.target_index += (reached & active).to(torch.long)
-        complete = self.target_index >= 4
-        term = collision | bounds
-        trunc = complete
-        self._crash |= term & active
-        self._reach_count += (reached & active).to(COMPUTE_DTYPE)
-        self.terminated |= term & active
-        self.truncated |= trunc & active
-        self.collision |= collision & active
-        self.out_of_bounds |= bounds & active
-        self.complete |= complete & active
+        record_waypoint_events(self, active, p.norm(dim=-1) > 100, CAPTURE_RADIUS, 4)
 
     def _step_end(self):
         """Time limit, reward and episode bookkeeping; returns step outputs."""
@@ -439,27 +400,7 @@ class FixedwingWaypointsEnv(BaseEnv, ResidualActionMixin):
         return term_out, trunc_out, done, time_outs
 
     def _episode_stats(self, done):
-        """Episode summary rates over the finishing replicas (``done`` non-empty).
-
-        Masked sums equal the boolean-indexed sums exactly (integer counts in
-        float32), without the data-dependent shapes of indexing.
-        """
-        n = done.sum().clamp_min(1)
-        crashes = done & self.collision
-        oob = done & self.out_of_bounds
-        timeouts = done & self.truncated & ~self.complete
-        reached = torch.where(done, self.target_index, 0).to(COMPUTE_DTYPE).sum()
-        self.completed_metrics["waypoints_reached"] += reached
-        self.completed_metrics["crashes"] += crashes.to(COMPUTE_DTYPE).sum()
-        self.completed_metrics["out_of_bounds"] += oob.to(COMPUTE_DTYPE).sum()
-        self.completed_metrics["timeouts"] += timeouts.to(COMPUTE_DTYPE).sum()
-        return (
-            (done & self.complete).to(COMPUTE_DTYPE).sum() / n,
-            reached / n,
-            crashes.to(COMPUTE_DTYPE).sum() / n,
-            oob.to(COMPUTE_DTYPE).sum() / n,
-            timeouts.to(COMPUTE_DTYPE).sum() / n,
-        )
+        return waypoint_stats(self, done)
 
     def get_observations(self):
         """Return the current observation packed in a TensorDict under 'policy'."""

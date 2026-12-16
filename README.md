@@ -90,56 +90,22 @@ python scripts/plot_diagnostics.py quadx --checkpoint results/quadx/checkpoint.p
 
 ## Benchmark experiment
 
-One command runs the full protocol — train, classical baselines, and
-evaluation — across all 10 tasks. Each stage is resumable: runs with an
-existing `run.json` / `eval_seed_*.json` / `baseline.json` are skipped.
+The [0.2 protocol](docs/verified.md) covers nine civilian research tasks. Start with a short CPU run and a paired development report.
 
-```bash
-# all stages: train -> baselines -> evaluation (~2-3 days, one GPU)
-python scripts/run_experiment.py
+~~~bash
+python -m scripts.run_experiment --smoke
+python -m scripts.aggregate_5seed --smoke
+~~~
 
-# single stage
-python scripts/run_experiment.py --phase train        # 150 training runs
-python scripts/run_experiment.py --phase baselines    # classical controllers
-python scripts/run_experiment.py --phase eval         # evaluate every checkpoint
+The full experiment compares scratch PPO, BC-initialized PPO and residual PPO to the default classical controller. Each final checkpoint runs on five evaluation seeds with 1024 replicas per seed. The complete nine-task schedule has 135 training jobs. The example selects one task.
 
-# subset of tasks / seeds
-python scripts/run_experiment.py --tasks quadx missile --seeds 11 22
-```
+~~~bash
+python -m scripts.run_experiment --tasks docking --backend gpu
+python -m scripts.aggregate_5seed --tasks docking
+python -m scripts.benchmark_space
+~~~
 
-**Experiment matrix** (fair comparison: every other hyperparameter is shared)
-
-| Axis | Value |
-|---|---|
-| Method | `ppo_scratch` · `bc_ppo` (BC warm start) · `residual_ppo` (ρ=0.05) |
-| Training seeds | 11, 22, 33, 44, 55 |
-| Evaluation seeds | 1011, 1022, 1033, 1044, 1055 |
-| Parallelism | 3 workers (best on one GPU; more only adds CPU overhead) |
-| Output | `results/5seed/<task>/<method>/seed_<s>/` |
-
-**Run artifacts** (per run directory)
-
-| File | Contents |
-|---|---|
-| `run.json` | training cost (transitions, wall clock, success rate) |
-| `eval_seed_<n>.json` | success rate, return and related metrics for one eval seed |
-| `checkpoint.pt` | final policy weights |
-| `config.json` | environment and training configuration (for reproduction) |
-
-Aggregate the runs into a report:
-
-```bash
-python scripts/aggregate_5seed.py
-# -> results/5seed/summary.json  +  results/5seed/report.md
-```
-
-> **Long runs:** detach from the terminal with `setsid` so a dropped session
-> does not kill the job:
-> ```bash
-> setsid python scripts/run_experiment.py > results/5seed/run.log 2>&1 &
-> ```
-> The log keeps key events only (start / finish / fail / progress) and does not
-> capture the child training output.
+Results go under `results/verified/`. Completed jobs are checked before reuse. Historical tables in this repository use earlier scoring and dynamics.
 
 ## CUDA acceleration
 
@@ -165,47 +131,9 @@ python scripts/eval.py rocket --performance --out results/cuda_rocket
 These acceleration options default to off. Unsupported PPO configurations
 retain the upstream update implementation.
 
-### Execution layers
+### Performance measurement
 
-With `performance=True` the environment step runs as a short sequence of CUDA
-graph replays (`algorithms/performance.py`):
-
-1. **Genesis performance mode.** Genesis compiles static-array kernels
-   specialised to the scene. For these single-body (6-DOF) vehicles it then
-   solves contacts with its one-kernel *monolith* Newton arm. The generic
-   kernels instead pin the *decomposed* arm, whose iteration loop runs on the
-   host with a synchronization per iteration on GPUs below SM 9.0 (RTX 30/40
-   series). Both arms use the same physical problem and solver tolerance, but their
-   execution paths differ and may produce floating-point differences. Equal
-   tolerances alone do not establish equivalence of complete trajectories or
-   training behavior.
-2. **Whole-substep graphs with Genesis kernels inside.** Quadrants kernels
-   are recorded into the same CUDA graph as the Torch math: Quadrants' own
-   graph launches are switched to plain launches while capturing, the launch
-   contexts whose host argument buffers back the recorded copies are kept
-   alive, and Genesis' periodic error check and host step counter are replayed
-   at Genesis' own cadence.
-3. **Graphed step segments.** Each `env.step` is split at its host decisions
-   (pause-restore, reset, episode logging) into segments that update
-   persistent buffers in place (`_step_begin`, `_control_step`, `_step_end`,
-   `_reset_replicas`; `_step_core` for the spacecraft tasks). Each segment
-   replays as one graph. Before a segment is captured, its second warmup and
-   the capture are audited: integer counters are replayed, and any other host
-   state change (a tensor attribute replaced instead of updated in place)
-   keeps that segment eager with a message instead of replaying stale state.
-4. **Optional fused task math** (`AEROSPACE_FUSE=1`). Inductor fuses the
-   elementwise plant, controller, observation and integrator math into Triton
-   kernels that the segment graphs then record. Fusion contracts
-   multiply-adds and may reorder reductions (float32-rounding differences),
-   and adds a one-time compilation at startup.
-
-| Variable | Default | Effect |
-| --- | --- | --- |
-| `AEROSPACE_GENESIS_PERFORMANCE` | `1` | `0` keeps Genesis' generic kernels (bitwise as before; layers 2-3 then fall back to Torch-only segments) |
-| `AEROSPACE_NATIVE_CAPTURE` | `1` | `0` keeps Genesis calls outside CUDA graphs |
-| `AEROSPACE_SEGMENT_GRAPHS` | `1` | `0` disables graphed step segments |
-| `AEROSPACE_FUSE` | `0` | `1` enables fused task math (layer 4) |
-| `AEROSPACE_SEGMENT_DEBUG` | `0` | `1` reports why a segment re-warms |
+Spacecraft tasks capture the tensor integrator in a CUDA graph and handle resets and counters separately. Atmospheric acceleration depends on the Genesis backend. Run `python -m scripts.benchmark_space` for setup and warmup, replay counts, peak memory and median steady-state step latency. Training also includes inference, sampling and updates.
 
 ## Task overview
 

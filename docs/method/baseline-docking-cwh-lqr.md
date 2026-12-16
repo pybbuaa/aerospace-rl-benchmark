@@ -1,3 +1,5 @@
+> **Historical record.** These settings and results predate version 0.2. See the [current protocol](../verified.md) for the dynamics, scoring, seeds and commands.
+
 # Docking Baseline: Symplectic-Exact CWH Discrete LQR with Constraint Layers (`DockingCWHLQRBaseline`)
 
 **English** · [简体中文](baseline-docking-cwh-lqr.zh-CN.md)

@@ -1,3 +1,5 @@
+> **Historical record.** These settings and results predate version 0.2. See the [current protocol](verified.md) for the dynamics, scoring, seeds and commands.
+
 # Frozen Evaluation Protocol (2026-10-22)
 
 **English** · [简体中文](evaluation_protocol.zh-CN.md)

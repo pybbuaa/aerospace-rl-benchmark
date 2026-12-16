@@ -14,11 +14,11 @@ Methods
     rocket      powered-descent guidance (ZEM/ZEV) + TVC/fin attitude hold
     satellite   quaternion PD + singularity-robust damped CMG steering
     transfer    Gauss planetary-equation tangential-thrust guidance
-    docking     CWH-LQR terminal approach (exact symplectic discretization,
+    docking     CWH-LQR terminal approach (exact ZOH discretization,
                 Bryson Q/R on the task tolerances, per-axis saturation,
                 200 m range-corridor shield, terminal capture net, fuel derate)
     rendezvous  receding-horizon CWH two-impulse terminal guidance (exact
-                symplectic STM, online transfer-time ratchet) to a hold point
+                CWH STM, online transfer-time ratchet) to a hold point
                 between the keep-out and success spheres
     missile     augmented proportional navigation (APN, N=15, half-N gravity
                 compensation, first-order LOS-rate filter) mapped through the
@@ -34,7 +34,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from scipy.linalg import logm, solve_discrete_are
+from scipy.linalg import solve_discrete_are
 from scipy.optimize import linear_sum_assignment
 from scipy.signal import place_poles
 
@@ -127,11 +127,11 @@ def _quadx_current_target(o, R):
 # LVLH orbital mean motion n = sqrt(mu / a^3) is NOT recoverable from the
 # 6-dim CWH relative-state obs alone (the target orbit's absolute r, v are
 # env-private), so we hard-code the 400 km LEO value used by both tasks.
-_LEO_N = 0.0011314003283155144  # rad/s; mu=3.986e14, a=6.778 Mm
+_LEO_N = math.sqrt(3.986e14 / 6.778e6**3)  # rad/s; mu=3.986e14, a=6.778 Mm
 _LEO_DT = 1.0  # s (both docking and rendezvous use dt=1)
 
 
-def _cwh_lqr(env, q_pos, q_vel, r_acc, dt=None, method="symplectic"):
+def _cwh_lqr(env, q_pos, q_vel, r_acc, dt=None, method="zoh"):
     """Discrete CWH-LQR on x=[p, v] with u = acceleration [m/s^2].
 
     ``q_pos``, ``q_vel``, ``r_acc`` may be Python scalars or ``(num_envs,)``
@@ -148,25 +148,14 @@ def _cwh_lqr(env, q_pos, q_vel, r_acc, dt=None, method="symplectic"):
     relative-state obs alone (env-private orbital parameters).
     """
     batched = any(torch.is_tensor(x) for x in (q_pos, q_vel, r_acc))
-    n = _LEO_N
     dt = _LEO_DT if dt is None else dt
-    G = np.zeros((3, 3))
-    G[0, 0] = 3 * n * n
-    G[2, 2] = -n * n
-    H = np.zeros((3, 3))
-    H[0, 1] = 2 * n
-    H[1, 0] = -2 * n
-    I3 = np.eye(3)
-    if method == "symplectic":
-        Ad = np.zeros((6, 6))
-        Ad[:3, :3] = I3 + dt * dt * G
-        Ad[:3, 3:] = dt * (I3 + dt * H)
-        Ad[3:, :3] = dt * G
-        Ad[3:, 3:] = I3 + dt * H
-        Bd = np.zeros((6, 3))
-        Bd[:3] = dt * dt * I3
-        Bd[3:] = dt * I3
-    else:
+    if method == "zoh":
+        Ad, Bd = _cwh_discrete_model(env, dt)
+    elif method == "taylor2":
+        n = _LEO_N
+        I3 = np.eye(3)
+        G = np.diag((3 * n * n, 0.0, -n * n))
+        H = np.array(((0., 2*n, 0.), (-2*n, 0., 0.), (0., 0., 0.)))
         Ac = np.zeros((6, 6))
         Ac[:3, 3:] = I3
         Ac[3:, :3] = G
@@ -176,6 +165,9 @@ def _cwh_lqr(env, q_pos, q_vel, r_acc, dt=None, method="symplectic"):
         M = Ac * dt
         Ad = np.eye(6) + M + 0.5 * M @ M
         Bd = (np.eye(6) * dt + 0.5 * Ac * dt * dt) @ Bc
+
+    else:
+        raise ValueError(f"unknown CWH model {method}")
 
     if not batched:
         Q = np.diag([q_pos] * 3 + [q_vel] * 3)
@@ -187,8 +179,8 @@ def _cwh_lqr(env, q_pos, q_vel, r_acc, dt=None, method="symplectic"):
     # ---- batched path: each env has its own (q_pos, q_vel, r_acc) --------
     dev = env.device
     f64 = torch.float64
-    Ad_t = torch.as_tensor(Ad, device=dev, dtype=f64)  # [6, 6]
-    Bd_t = torch.as_tensor(Bd, device=dev, dtype=f64)  # [6, 3]
+    Ad_t = torch.tensor(Ad, device=dev, dtype=f64)  # [6, 6]
+    Bd_t = torch.tensor(Bd, device=dev, dtype=f64)  # [6, 3]
     I3t = torch.eye(3, device=dev, dtype=f64)
 
     def _promote(x):
@@ -224,45 +216,11 @@ def _cwh_lqr(env, q_pos, q_vel, r_acc, dt=None, method="symplectic"):
     return K.to(COMPUTE_DTYPE)
 
 
-def _cwh_symplectic_Ad(env):
-    """One-step transition matrix of the exact symplectic-Euler CWH plant.
-
-    n, dt hard-coded (_LEO_N, _LEO_DT); RL agent cannot recover n from CWH
-    relative-state obs alone (env-private LVLH parameters).
-    """
-    n = _LEO_N
-    dt = _LEO_DT
-    G = np.diag((3 * n * n, 0.0, -n * n))
-    H = np.array(((0.0, 2 * n, 0.0), (-2 * n, 0.0, 0.0), (0.0, 0.0, 0.0)))
-    I3 = np.eye(3)
-    Ad = np.zeros((6, 6))
-    Ad[:3, :3] = I3 + dt * dt * G
-    Ad[:3, 3:] = dt * (I3 + dt * H)
-    Ad[3:, :3] = dt * G
-    Ad[3:, 3:] = I3 + dt * H
-    return Ad
-
-
 def _cwh_discrete_model(env, dt=None):
-    """Exact symplectic-Euler CWH model (Ad, Bd) with u = acceleration.
+    """Use the nominal design orbit, never the live per-replica parameters."""
+    from environments.common.cwh import cwh_discrete
 
-    n, dt hard-coded (_LEO_N, _LEO_DT); RL agent cannot recover n from CWH
-    relative-state obs alone (env-private LVLH parameters).
-    """
-    n = _LEO_N
-    dt = _LEO_DT if dt is None else dt
-    G = np.diag((3.0 * n * n, 0.0, -n * n))
-    H = np.array(((0.0, 2.0 * n, 0.0), (-2.0 * n, 0.0, 0.0), (0.0, 0.0, 0.0)))
-    I3 = np.eye(3)
-    Ad = np.zeros((6, 6))
-    Ad[:3, :3] = I3 + dt * dt * G
-    Ad[:3, 3:] = dt * (I3 + dt * H)
-    Ad[3:, :3] = dt * G
-    Ad[3:, 3:] = I3 + dt * H
-    Bd = np.zeros((6, 3))
-    Bd[:3] = dt * dt * I3
-    Bd[3:] = dt * I3
-    return Ad, Bd
+    return cwh_discrete(_LEO_N, _LEO_DT if dt is None else dt)
 
 
 def _cwh_pole_gain(env, wn, zeta=0.9, ratios=(0.8, 1.0), dt=None):
@@ -3030,11 +2988,11 @@ class DockingCWHLQRBaseline(Baseline):
     the origin; success |p| < pos_goal (1 m) AND |v| < vel_goal (0.1 m/s)
     at the same step; hard failure |p| > range_fail (200 m) or fuel
     >= fuel0 (2 kg); no keep-out sphere on docking (rendezvous-only);
-    500-step horizon; symplectic Euler at dt = 1 s.
+    500-step horizon; zero-order hold at dt = 1 s.
 
     LQR design
         The continuous CWH model is discretized EXACTLY as the plant's
-        symplectic Euler step (zero discretization error, see _cwh_lqr)
+        zero-order hold step (zero discretization error, see _cwh_lqr)
         and the gain follows from the discrete Riccati equation
         (scipy solve_discrete_are), K = (R + Bd' P Bd)^-1 Bd' P Ad.
         Q/R follow Bryson normalization by the task tolerances:
@@ -3304,7 +3262,7 @@ class RendezvousTwoImpulseBaseline(Baseline):
     through an explicit per-axis saturation map); success |p| < pos_goal
     (10 m) AND |v| < vel_goal (0.5 m/s) at the same step; failure |p| <
     keep_out (5 m), |p| > range_fail (2000 m) or fuel >= 4 kg; 1000-step
-    horizon; symplectic Euler at dt = 1 s, n = 1.13e-3 rad/s.
+    horizon; zero-order hold at dt = 1 s, n = 1.13e-3 rad/s.
 
     Target selection: the hold point r_f = hold_radius * p0/|p0| is latched
     on the initial line of sight, between the keep-out and success spheres,
@@ -3322,9 +3280,8 @@ class RendezvousTwoImpulseBaseline(Baseline):
         ZEV  = 0    - (Phi_vr p + Phi_vv v)                velocity error at T
         dv1 = Phi_rv^-1 ZEM                               position pulse, now
         dv2 = ZEV - Phi_vv dv1                             velocity pulse, at T
-    with Phi = Ad^t_go the exact symplectic-Euler STM (Ad^k = expm(logm(Ad)/dt
-    * k dt), computed batched with torch.matrix_exp), so coasting arcs are
-    predicted with ZERO model error against the plant.
+    Phi uses the closed-form transition of the nominal CWH model.
+    Its coast prediction is exact for that model up to numerical rounding.
 
     Impulse -> finite-thrust mapping: the pair (dv1, dv2) is spread over the
     remaining time as the min-energy thrust program whose first step is the
@@ -3357,14 +3314,6 @@ class RendezvousTwoImpulseBaseline(Baseline):
         self.hold = float(self._design("hold", keep_out + 0.8 * (pos_goal - keep_out)))
         self.ext_margin = int(self._design("ext_margin", 10))
         self.t_cap = int(self._design("t_cap", env.max_steps - 8))
-        # exact discrete generator: Ad^k = expm(gen * k * dt), batched per env
-        Ad = _cwh_symplectic_Ad(env)
-        L = logm(Ad)
-        if np.iscomplexobj(L):
-            if np.abs(L.imag).max() > 1e-9:
-                raise ValueError("symplectic Ad has eigenvalues on the negative real axis")
-            L = L.real
-        self.gen = torch.as_tensor(L / env.dt, device=self.device, dtype=COMPUTE_DTYPE)
         n = env.num_envs
         self.rf = torch.zeros((n, 3), device=self.device, dtype=COMPUTE_DTYPE)
         self.t_arr = torch.zeros(n, device=self.device, dtype=COMPUTE_DTYPE)  # [steps]
@@ -3378,9 +3327,22 @@ class RendezvousTwoImpulseBaseline(Baseline):
         self.rf.masked_fill_(mask[:, None], 0.0)
 
     def _stm(self, t_go):
-        """Exact symplectic STM blocks for per-env horizons t_go [s]: (N,6,6)."""
-        Phi = torch.matrix_exp(self.gen[None] * t_go[:, None, None])
-        return Phi[:, :3, :3], Phi[:, :3, 3:], Phi[:, 3:, :3], Phi[:, 3:, 3:]
+        """Closed-form CWH transition blocks. Avoid a batched matrix exponential."""
+        n = _LEO_N
+        u = t_go.double() * n
+        c, s = u.cos(), u.sin()
+        d = 1 - c
+        z, one = torch.zeros_like(u), torch.ones_like(u)
+
+        def block(*entries):
+            return torch.stack(entries, -1).view(-1, 3, 3).to(t_go.dtype)
+
+        return (
+            block(1 + 3*d, z, z, 6*(s-u), one, z, z, z, c),
+            block(s/n, 2*d/n, z, -2*d/n, (4*s-3*u)/n, z, z, z, s/n),
+            block(3*n*s, z, z, -6*n*d, z, z, z, z, -n*s),
+            block(c, 2*s, z, -2*s, 4*c-3, z, z, z, c),
+        )
 
     def _plan(self, p, v, rf, t_go):
         """STM blocks, zero-effort errors and both impulses for arrival at rf
@@ -3456,7 +3418,7 @@ class RendezvousCWHPDBaseline(Baseline):
     Same task contract as ``RendezvousTwoImpulseBaseline`` (SpaceRendezvousEnv;
     LVLH x radial / y along-track / z cross-track, [p; v] obs, per-axis
     normalized thrust in [-1, 1] -> 10 N/axis on 500 kg = 0.02 m/s^2 per-axis
-    authority, dt = 1 s symplectic Euler, n = 1.13e-3 rad/s, success
+    authority, dt = 1 s zero-order hold, n = 1.13e-3 rad/s, success
     |p| < 10 m & |v| < 0.5 m/s, 5 m keep-out sphere, 2000 m range-fail,
     4 kg fuel, 1000-step horizon).
 
@@ -3467,7 +3429,7 @@ class RendezvousCWHPDBaseline(Baseline):
         F/m_z = a_des_z + n^2 z
     so the thrust cancels the CWH coupling terms of the plant exactly and the
     unsaturated closed loop reduces to three decoupled double integrators
-    p'' = -wn^2 p - 2 zeta wn p' (per axis, symplectic-Euler discretized with
+    p'' = -wn^2 p - 2 zeta wn p' (per axis, zero-order-hold discretized with
     the plant).  The command is multiplied by the mass, clamped to the
     per-axis thrust limit and mapped to the normalized action
     u = clamp(F / f_max).  No keep-out shield, planner, fuel manager or
@@ -3563,7 +3525,7 @@ class DockingCWHPlacementBaseline(Baseline):
     z cross-track), observation state x = [p, v] in m and m/s; action =
     per-axis normalized thrust in [-1, 1] -> F = u * f_max (10 N/axis on
     m = 500 kg, a_max = 0.02 m/s^2); target state x_ref = 0; success
-    |p| < 1 m AND |v| < 0.1 m/s; 500-step horizon; symplectic Euler at
+    |p| < 1 m AND |v| < 0.1 m/s; 500-step horizon; zero-order hold at
     dt = 1 s.
 
     Design
@@ -4002,6 +3964,10 @@ def build_baseline(vehicle, env, variant=None, **controller_kwargs):
             raise KeyError(
                 f"no baseline variant {variant!r} for task {vehicle!r}; known: {known}"
             ) from None
+    # The full-scale landing model uses the PD controller. Expose its real
+    # identity, including its tunable gains, to evaluators and gain scheduling.
+    if cls is RocketPDGBaseline and getattr(env, "f9_real", False):
+        cls = RocketPDLandingBaseline
     return cls(env, **controller_kwargs)
 
 

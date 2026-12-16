@@ -1,3 +1,5 @@
+> **Historical record.** These settings and results predate version 0.2. See the [current protocol](../verified.md) for the dynamics, scoring, seeds and commands.
+
 # Rendezvous Baseline: Receding-Horizon CWH Two-Impulse Guidance (`RendezvousTwoImpulseBaseline`)
 
 **English** · [简体中文](baseline-rendezvous-two-impulse.zh-CN.md)

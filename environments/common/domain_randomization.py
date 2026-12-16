@@ -219,3 +219,15 @@ def apply_domain_randomization(env, randomize_spec, seed, counter, mask=None):
     """
     stage_domain_randomization(env, randomize_spec, seed, counter)
     return apply_staged_domain_randomization(env, mask)
+
+
+def realistic_ranges(defaults, *, cg=(0.90, 1.10)):
+    """Additional plant, sensor and actuator ranges for realistic flight models."""
+    return {
+        **defaults, "sensor": (0.8, 1.2), "cg": cg, "cg_y": cg, "cg_z": cg,
+        **dict.fromkeys(("inertia", "inertia_x", "inertia_y", "inertia_z"), (0.9, 1.1)),
+        "cl_alpha": (0.92, 1.08), "cd0": (0.85, 1.15), "stall": (0.9, 1.1),
+        "oswald": (0.95, 1.05), "actuator_deadband": (0.5, 2.0),
+        "actuator_backlash": (0.5, 2.0), "actuator_asymmetry": (0.7, 1.3),
+        "actuator_delay": (0.0, 2.0),
+    }

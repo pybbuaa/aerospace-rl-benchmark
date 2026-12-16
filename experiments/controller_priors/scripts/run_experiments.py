@@ -890,9 +890,10 @@ def run_smoke(args):
     out_root = args.out_root or Path(str(RESULTS_ROOT) + "_smoke")
     tag = args.tag or "smoke_v1"
     if args.force:
-        import shutil  # noqa: E402
+        # Give forced runs their own namespace, including during a dry run.
+        from uuid import uuid4
 
-        shutil.rmtree(out_root, ignore_errors=True)
+        tag = f"{tag}-{uuid4().hex[:12]}"
     summary = []
     for task in ("docking", "satellite"):
         num_envs = 64

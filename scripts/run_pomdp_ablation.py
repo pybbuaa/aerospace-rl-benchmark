@@ -142,17 +142,11 @@ def main() -> None:
                         try:
                             from scripts.eval_control_quality import _load_checkpoint_policy
                             from scripts._icml_common import evaluate_policy_telemetry
-                            from algorithms.residual.residual_env import ResidualVecEnv
 
                             env, policy, tb_dir = _load_checkpoint_policy(
                                 task, env, run_dir / "checkpoint.pt", cfg
                             )
-                            reset_fn = (
-                                getattr(env, "reset_idx", None)
-                                if isinstance(env, ResidualVecEnv)
-                                else None
-                            )
-                            m = evaluate_policy_telemetry(task, env, policy, reset_fn=reset_fn)
+                            m = evaluate_policy_telemetry(task, env, policy)
                             m["eval_seed"] = int(es)
                             per_eval.append(m)
                         finally:

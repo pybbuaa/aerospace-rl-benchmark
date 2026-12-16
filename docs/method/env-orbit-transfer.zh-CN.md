@@ -25,7 +25,7 @@
 
 $$\dot r=v,\qquad \dot v=-\frac{\mu}{\lVert r\rVert^{3}}r+\frac{f_{\max}}{m}u,\qquad \dot m=-\frac{f_{\max}\lVert u\rVert_{1}}{I_{\mathrm{sp}}g_0}, \tag{1}$$
 
-$g_0=9.80665$ m/s²。注意质量消耗正比于指令的 $\ell_1$ 范数：同时点火的每个轴都耗推进剂。7 维状态 $[r,v,m]$ 用经典 RK4、$h=10$ s、每 300 s 控制步 30 个子步积分（参考实现用 Orekit 自适应 Dormand–Prince 8(5,3) 积分同一 ODE；定步长下每圈相位误差远低于奖励粒度）。未激活副本冻结。
+$g_0=9.80665$ m/s²。注意质量消耗正比于指令的 $\ell_1$ 范数：同时点火的每个轴都耗推进剂。状态采用 float64，质量按恒定质量流量解析更新，位置与速度用经典 RK4、$h=10$ s、每 300 s 控制步 30 个子步积分（参考实现用 Orekit 自适应 Dormand–Prince 8(5,3) 积分同一 ODE；定步长下每圈相位误差远低于奖励粒度）。未激活副本冻结。
 
 初始笛卡尔状态由固定根数与采样的平近点角求 Kepler 方程 $M=E-e\sin E$ 得偏近点角，从 $E_0=M$ 做 8 次固定 Newton–Raphson 迭代：
 
@@ -75,7 +75,7 @@ $$r_t=\Phi(s_{t+1})-\Phi(s_t), \tag{5}$$
 ## 7. 成功、终止与截断
 
 - **超时 / 结算**：`count >= 166` 步（$49{,}800$ s）。若副本活动且未违反，回合以 `truncated` 结束并记录终端 $R$。
-- **成功**：任务级成功为参考目标在最终轨道上的取值：`complete = grant ∧ (R > 0)`。（参考实现在任意 done 时报告 `is_success=True`，在仅超时终止下为空泛；此处 `completed_successes` 统计终端奖励为正的回合。）
+- **成功**：任务级成功为参考目标在最终轨道上的取值：`complete = grant ∧ (R > 10^{-6})`。（参考实现在任意 done 时报告 `is_success=True`，在仅超时终止下为空泛；此处 `completed_successes` 统计终端奖励为正的回合。）
 - **防御性终止**（标记 `terminated`；在参考 10 mN 推力下不可达，用于防止超参变化污染指标）：撞击 $r_p<6{,}378{,}137$ m（WGS84 赤道半径）；逃逸 $r_a\le0$（轨道能量非正）；质量耗尽 $m\le1$ kg。
 - **bootstrap 语义**：该固定时域任务的步数上限是真正终端，故 `extras['time_outs']` 全为 False，不做 $\gamma V(s')$ 超时 bootstrap。`max_episode_length=168`。
 

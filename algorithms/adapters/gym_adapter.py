@@ -37,24 +37,28 @@ class GymVectorAdapter:
         `SpaceDockingEnv`).
     as_numpy : bool, default False
         If True, convert observations/rewards/dones to NumPy arrays for CPU-based
-        external libraries; keep False (default) for zero-copy GPU training.
+        external libraries; set snapshot=False to borrow live tensor buffers.
     """
 
-    def __init__(self, env: Any, *, as_numpy: bool = False):
+    def __init__(self, env: Any, *, as_numpy: bool = False, snapshot: bool = True):
+        self.snapshot = snapshot
         self.env = env
         self.as_numpy = bool(as_numpy)
         self.num_envs: int = int(env.num_envs)
         self.device: torch.device = torch.device(env.device)
-        self.obs_dim: int = int(env.num_obs)
+        self.obs_dim: int = int(env.get_observations()["policy"].shape[-1])
         self.act_dim: int = int(env.num_actions)
         self.observation_space = BoxSpec((self.obs_dim,), float("-inf"), float("inf"))
         self.action_space = BoxSpec((self.act_dim,), -1.0, 1.0)
 
     def _unwrap_obs(self, td: Any) -> Any:
         obs = td["policy"] if isinstance(td, dict) or hasattr(td, "keys") else td
+        return self._export(obs)
+
+    def _export(self, tensor):
         if self.as_numpy:
-            return obs.detach().cpu().numpy()
-        return obs
+            return tensor.detach().to("cpu", copy=self.snapshot).numpy()
+        return tensor.clone() if self.snapshot else tensor
 
     def reset(self) -> tuple[Any, dict[str, Any]]:
         """Reset all replicas and return `(obs, info)`."""
@@ -84,18 +88,8 @@ class GymVectorAdapter:
                     extras["terminal_observations"]
                 )
             if "time_outs" in extras:
-                to = extras["time_outs"]
-                info["time_outs"] = to.detach().cpu().numpy() if self.as_numpy else to
-
-        if self.as_numpy:
-            return (
-                obs,
-                rew.detach().cpu().numpy(),
-                term.detach().cpu().numpy(),
-                trunc.detach().cpu().numpy(),
-                info,
-            )
-        return obs, rew, term, trunc, info
+                info["time_outs"] = self._export(extras["time_outs"])
+        return obs, self._export(rew), self._export(term), self._export(trunc), info
 
     def close(self) -> None:
         self.env.close()

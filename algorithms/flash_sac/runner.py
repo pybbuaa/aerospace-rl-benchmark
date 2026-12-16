@@ -29,6 +29,8 @@ class _GPUReplayBuffer:
 
     def __init__(self, capacity: int, obs_dim: int, act_dim: int, device: torch.device):
         self.capacity = int(capacity)
+        if self.capacity <= 0:
+            raise ValueError("replay capacity must be positive")
         self.device = device
         self.obs = torch.zeros((capacity, obs_dim), device=device, dtype=torch.float32)
         self.next_obs = torch.zeros((capacity, obs_dim), device=device, dtype=torch.float32)
@@ -48,14 +50,35 @@ class _GPUReplayBuffer:
         term: torch.Tensor,
     ) -> None:
         n = obs.shape[0]
-        idx = (torch.arange(n, device=self.device) + self.ptr) % self.capacity
-        self.obs[idx] = obs
-        self.act[idx] = act
-        self.rew[idx] = rew.reshape(-1, 1)
-        self.next_obs[idx] = next_obs
-        self.term[idx] = term.to(torch.float32).reshape(-1, 1)
+        if n > self.capacity:
+            raise ValueError("replay capacity must cover one vector step")
+        # Contiguous writes avoid building and scattering a device index on every step.
+        end = min(self.capacity, self.ptr + n)
+        first = end - self.ptr
+        for dst, src in zip(self._columns(), (obs, next_obs, act, rew.reshape(-1, 1), term.reshape(-1, 1))):
+            dst[self.ptr:end].copy_(src[:first])
+            if n > first:
+                dst[:n - first].copy_(src[first:])
         self.ptr = (self.ptr + n) % self.capacity
         self.size = min(self.size + n, self.capacity)
+
+    def _columns(self):
+        return self.obs, self.next_obs, self.act, self.rew, self.term
+
+    def state_dict(self):
+        return dict(capacity=self.capacity, ptr=self.ptr, size=self.size,
+                    columns=[x[:self.size].detach().to("cpu", copy=True) for x in self._columns()])
+
+    def load_state_dict(self, state):
+        ptr, size = state["ptr"], state["size"]
+        if (state["capacity"] != self.capacity or not 0 <= ptr < self.capacity
+                or not 0 <= size <= self.capacity or (size < self.capacity and ptr != size)):
+            raise ValueError("incompatible replay capacity or cursor")
+        for dst, src in zip(self._columns(), state["columns"], strict=True):
+            if dst[:size].shape != src.shape:
+                raise ValueError("incompatible replay shape")
+            dst[:size].copy_(src)
+        self.ptr, self.size = ptr, size
 
     def sample(self, batch_size: int) -> tuple[torch.Tensor, ...]:
         idx = torch.randint(0, self.size, (batch_size,), device=self.device)
@@ -370,15 +393,17 @@ class FlashSACRunner:
                     else:
                         act, _ = self.actor.sample(self._norm(obs))
 
+                # The vector env overwrites the live observation buffer on step().
+                previous = obs.clone()
                 next_td, rew, dones, extras = self.env.step(act)
                 next_obs = self._unwrap(next_td)
                 time_outs = extras.get("time_outs", torch.zeros_like(dones)) if isinstance(extras, dict) else torch.zeros_like(dones)
                 term = dones.bool() & ~time_outs.bool()
                 real_next = next_obs
-                if isinstance(extras, dict) and "terminal_observations" in extras and bool(dones.any()):
+                if isinstance(extras, dict) and "terminal_observations" in extras:
                     t_obs = self._unwrap(extras["terminal_observations"])
                     real_next = torch.where(dones.bool()[:, None], t_obs, next_obs)
-                self.buf.add_batch(obs, act, rew.to(self.device), real_next, term)
+                self.buf.add_batch(previous, act, rew.to(self.device), real_next, term)
                 obs = next_obs
 
                 if self.buf.size < self.batch_size:
@@ -432,6 +457,8 @@ class FlashSACRunner:
             "obs_norm": self.obs_norm.state_dict() if self.obs_norm is not None else None,
             "log_alpha": self.log_alpha.detach().cpu(),
             "iter": self.current_learning_iteration,
+            "replay": self.buf.state_dict(),
+            "optimizers": [opt.state_dict() for opt in (self.actor_opt, self.critic_opt, self.alpha_opt)],
             "infos": infos,
         }
         if path is not None:
@@ -439,7 +466,15 @@ class FlashSACRunner:
         return state
 
     def load(self, path: str, map_location: str | None = None, load_optimizer: bool = False) -> dict:
-        data = torch.load(str(path), map_location=map_location or self.device, weights_only=False)
+        # Keep the serialized replay on the host to avoid duplicating it on CUDA.
+        data = torch.load(str(path), map_location="cpu", weights_only=True)
+        if load_optimizer:
+            if "replay" not in data or "optimizers" not in data:
+                raise ValueError("legacy FlashSAC checkpoint supports inference only")
+            self.buf.load_state_dict(data["replay"])
+            for opt, state in zip((self.actor_opt, self.critic_opt, self.alpha_opt),
+                                  data["optimizers"], strict=True):
+                opt.load_state_dict(state)
         self.actor.load_state_dict(data["actor"])
         self.critic.load_state_dict(data["critic"])
         self.critic_tgt.load_state_dict(data["critic_tgt"])

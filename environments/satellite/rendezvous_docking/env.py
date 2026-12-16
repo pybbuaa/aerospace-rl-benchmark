@@ -5,12 +5,12 @@ Task reference: the SpaceGym docking / rendezvous benchmarks (Supreeth &
 Mehta, "SpaceGym: A Gymnasium-Based Benchmark for Deep Reinforcement
 Learning in Spacecraft Proximity Operations", CVPR 2026 Workshop on
 AI4Space, CC BY 4.0). No public reference implementation exists, so both
-tasks are reproduced parameter-for-parameter from the paper's Section 3.
+tasks are adaptations with the changes to resources and rewards below.
 
 Dynamics: Clohessy-Wiltshire-Hill linearized relative motion in the LVLH
 frame of a circular 400 km target orbit (a = 6778 km, m = 500 kg fixed,
-mu = 3.986e14, n ~ 1.13e-3 rad/s), integrated with the paper's symplectic
-Euler scheme at dt = 1 s (Algorithm 1), fully tensorized on one device
+mu = 3.986e14, n ~ 1.13e-3 rad/s), propagated in double precision
+using exact zero-order hold over each 1 s policy interval
 (no engine, no gym).
 
 Docking: final approach from a 60-120 m separation; success requires
@@ -38,10 +38,11 @@ crashing into the target. Violations then cost a one-time terminal
 penalty; successes keep the 100-point terminal bonus.
 """
 import math
+import numpy as np
 import torch
 from tensordict import TensorDict
 from environments.common.plant import TensorRandom
-from environments.common.dynamics import COMPUTE_DTYPE
+from environments.common.cwh import cwh_discrete
 from algorithms.baselines.baselines import (DockingCWHLQRBaseline,
                                 RendezvousTwoImpulseBaseline)
 
@@ -110,14 +111,14 @@ class _CWHBase(BaseEnv, ResidualActionMixin):
 
     def __init__(self,num_envs=64,backend='cpu',seed=7,
                  residual=False,init_range=None,init_vmax=None,plant_kwargs=None,
-                 param_mismatch=None,domain_randomize=None,expose_resources=False):
+                 param_mismatch=None,domain_randomize=None,expose_resources=False,
+                 capture_half_angle_deg=None):
         if num_envs<1:raise ValueError('n must be positive')
         if backend not in ('cpu','gpu'):raise ValueError(backend)
         self.num_envs=num_envs
         # Optional MDP resource-observability toggle for E5 POMDP vs. MDP ablation:
         # False (default) -> 6-D (p, v); True -> 8-D (p, v, fuel_rem_frac, time_rem_frac).
         self.expose_resources = bool(expose_resources)
-        self.num_obs = 8 if self.expose_resources else 6
         # experiment-only overrides (defaults keep the benchmark contract):
         # demonstration-coverage scans move the spawn shell; model-mismatch
         # scans move the TRUE plant constants while the controller keeps its own
@@ -143,7 +144,12 @@ class _CWHBase(BaseEnv, ResidualActionMixin):
         if plant_kwargs:
             self.task_cfg['plant_kwargs']=dict(plant_kwargs)
         self.n=math.sqrt(self.mu/self.sma**3)
-        self.dt=1.                # integration step [s], Algorithm 1
+        self.dt = 1.0
+        A, B = cwh_discrete(self.n, self.dt)
+        self._transition = torch.tensor(
+            np.concatenate((A, B), axis=1).T, device=d, dtype=torch.float64
+        )
+        self.task_cfg["integrator"] = "cwh-zoh-fp64"
         # progress-mode reference decel: 60% of the per-axis thrust authority,
         # matching the brake profile proven feasible by the scripted-guidance check
         self.brake_ref=.6*self.f_max/self.mass if self.brake_ref is None else self.brake_ref
@@ -153,14 +159,23 @@ class _CWHBase(BaseEnv, ResidualActionMixin):
         self._solid = self.station_body_length is not None
         if self._solid:
             self._body_len = torch.tensor(
-                float(self.station_body_length), dtype=COMPUTE_DTYPE, device=d)
+                float(self.station_body_length), dtype=torch.float64, device=d)
             self._body_r = torch.tensor(
-                float(self.station_body_radius), dtype=COMPUTE_DTYPE, device=d)
+                float(self.station_body_radius), dtype=torch.float64, device=d)
             self._nose = torch.tensor(
-                float(self.chaser_nose_offset), dtype=COMPUTE_DTYPE, device=d)
+                float(self.chaser_nose_offset), dtype=torch.float64, device=d)
             self._tol = torch.tensor(
-                float(self.collision_tol), dtype=COMPUTE_DTYPE, device=d)
-        self.port_dir = torch.zeros((num_envs, 3), device=d, dtype=COMPUTE_DTYPE)
+                float(self.collision_tol), dtype=torch.float64, device=d)
+        # Optional translational approach cone. Its axis is observable, and
+        # enabling it creates a distinct benchmark and observation contract.
+        self.capture_cos = None
+        if capture_half_angle_deg is not None:
+            angle = float(capture_half_angle_deg)
+            if not self._solid or not 0 < angle < 90:
+                raise ValueError("capture_half_angle_deg requires docking and 0 < angle < 90")
+            self.capture_cos = math.cos(math.radians(angle))
+            self.task_cfg["capture_half_angle_deg"] = angle
+        self.port_dir = torch.zeros((num_envs, 3), device=d, dtype=torch.float64)
         self.max_episode_length=self.max_steps+2
         self.num_actions=3
         self.clip_actions=1.
@@ -170,21 +185,21 @@ class _CWHBase(BaseEnv, ResidualActionMixin):
         # therefore live in the same normalized units as the action the
         # controller emits -- storing +-f_max (newtons) here made
         # physical_action_space disagree with the step() contract.
-        self.action_low=torch.full((3,),-self.clip_actions,device=d,dtype=COMPUTE_DTYPE)
-        self.action_high=torch.full((3,),self.clip_actions,device=d,dtype=COMPUTE_DTYPE)
+        self.action_low=torch.full((3,),-self.clip_actions,device=d,dtype=torch.float64)
+        self.action_high=torch.full((3,),self.clip_actions,device=d,dtype=torch.float64)
         # Nominal per-axis thrust bounds [N] for design-model bookkeeping (the
         # live authority is ``self.f_max`` and becomes per-env under DR).
-        self.thrust_bounds_N=torch.full((3,),self.f_max,device=d,dtype=COMPUTE_DTYPE)
+        self.thrust_bounds_N=torch.full((3,),self.f_max,device=d,dtype=torch.float64)
         # Reward weights (paper Eq. 4/5).
         self.alpha=1.;self.beta=.1;self.gamma=.01;self.terminal_bonus=100.
 
         # initialize buffers
-        self.action=torch.zeros((num_envs,self.num_actions),device=d,dtype=COMPUTE_DTYPE)
-        self.p=torch.zeros((num_envs,3),device=d,dtype=COMPUTE_DTYPE)
+        self.action=torch.zeros((num_envs,self.num_actions),device=d,dtype=torch.float64)
+        self.p=torch.zeros((num_envs,3),device=d,dtype=torch.float64)
         self.v=torch.zeros_like(self.p)
-        self.fuel=torch.zeros(num_envs,device=d,dtype=COMPUTE_DTYPE)
-        self.d0=torch.zeros(num_envs,device=d,dtype=COMPUTE_DTYPE)
-        self.reward=torch.zeros(num_envs,device=d,dtype=COMPUTE_DTYPE)
+        self.fuel=torch.zeros(num_envs,device=d,dtype=torch.float64)
+        self.d0=torch.zeros(num_envs,device=d,dtype=torch.float64)
+        self.reward=torch.zeros(num_envs,device=d,dtype=torch.float64)
         self.count=torch.zeros(num_envs,device=d,dtype=torch.long)
         self.terminated=torch.zeros(num_envs,device=d,dtype=torch.bool)
         self.truncated=self.terminated.clone()
@@ -194,12 +209,13 @@ class _CWHBase(BaseEnv, ResidualActionMixin):
         self.rew_buf=torch.zeros(num_envs,device=d,dtype=torch.float32)
         self.reset_buf=torch.zeros(num_envs,device=d,dtype=torch.bool)
         self.episode_length_buf=torch.zeros(num_envs,device=d,dtype=torch.long)
-        self.returns=torch.zeros(num_envs,device=d,dtype=COMPUTE_DTYPE)
+        self.returns=torch.zeros(num_envs,device=d,dtype=torch.float64)
         self.completed_returns=torch.zeros_like(self.returns)
         self.completed_episodes=torch.zeros_like(self.episode_length_buf)
         self.completed_successes=torch.zeros_like(self.episode_length_buf)
 
         self._seed = seed
+        self.completed_metrics = {"fuel_used_kg": torch.zeros_like(self.fuel)}
         self.extras=dict()
         self.cfg=dict(self.task_cfg)
         self.rng=TensorRandom(num_envs,d,seed)
@@ -223,30 +239,24 @@ class _CWHBase(BaseEnv, ResidualActionMixin):
 
         self.reset()
 
-    def _accel(self,p,v,thrust):
-        """CWH accelerations (paper Eqs. 1-3): x radial, y along-track, z cross-track."""
-        n2=self.n*self.n
-        return torch.stack((3*n2*p[:,0]+2*self.n*v[:,1]+thrust[:,0]/self.mass,
-                            -2*self.n*v[:,0]+thrust[:,1]/self.mass,
-                            -n2*p[:,2]+thrust[:,2]/self.mass),-1)
-
-    def _integrate(self,thrust,mask):
-        """Symplectic Euler exactly as the paper's Algorithm 1."""
-        acc=self._accel(self.p,self.v,thrust)
-        vn=self.v+acc*self.dt
-        pn=self.p+vn*self.dt
-        fuel=thrust.norm(dim=-1)*self.dt/(self.isp*self.g0)
-        self.v.copy_(torch.where(mask[:,None],vn,self.v))
-        self.p.copy_(torch.where(mask[:,None],pn,self.p))
-        self.fuel.add_(torch.where(mask,fuel,torch.zeros_like(fuel)))
+    def _integrate(self, thrust, mask):
+        mass = self.mass
+        accel = thrust / (mass[:, None] if torch.is_tensor(mass) else mass)
+        state = torch.cat((self.p, self.v, accel), dim=1) @ self._transition
+        self.p.copy_(torch.where(mask[:, None], state[:, :3], self.p))
+        self.v.copy_(torch.where(mask[:, None], state[:, 3:], self.v))
+        used = thrust.norm(dim=-1) * self.dt / (self.isp * self.g0)
+        self.fuel.add_(torch.where(mask, used, 0.0))
 
     def _observe(self,mask):
         if self.expose_resources:
             fuel_rem = (1.0 - self.fuel / max(float(self.fuel0), 1e-6)).clamp(0.0, 1.0)
-            time_rem = (1.0 - self.count.to(COMPUTE_DTYPE) / max(float(self.max_steps), 1.0)).clamp(0.0, 1.0)
+            time_rem = (1.0 - self.count.to(torch.float64) / max(float(self.max_steps), 1.0)).clamp(0.0, 1.0)
             obs = torch.cat((self.p, self.v, fuel_rem[:, None], time_rem[:, None]), -1)
         else:
             obs=torch.cat((self.p,self.v),-1)
+        if self.capture_cos is not None:
+            obs = torch.cat((obs, self.port_dir), dim=-1)
         if self._observation is None:self._observation=obs.clone()
         else:self._observation.copy_(torch.where(mask[:,None],obs,self._observation))
 
@@ -266,10 +276,7 @@ class _CWHBase(BaseEnv, ResidualActionMixin):
         updates persistent buffers in place, so an execution backend may replay
         it as one CUDA graph; the reset and logging decisions stay here.
         """
-        if actions.device != torch.device(self.device):
-            raise ValueError(
-                "Actions must already be on env.device; implicit host/device copies are disabled"
-            )
+        self._validate_actions(actions)
         actions = self._residual_input(actions)
         term_out, trunc_out, done, time_outs, success_rate = self._step_core(actions)
         # Fresh tensors per step, as before: callers may keep them.
@@ -282,13 +289,13 @@ class _CWHBase(BaseEnv, ResidualActionMixin):
             self.extras["episode"] = {
                 "success_rate": success_rate.clone(),
                 "init_range_hi": torch.tensor(
-                    self.init_range[1], device=self.device, dtype=COMPUTE_DTYPE
+                    self.init_range[1], device=self.device, dtype=torch.float64
                 ),
             }
         else:
             self.extras.pop("episode", None)
 
-        if done_any or not getattr(self, "_skip_empty_resets", False):
+        if done_any:
             self.reset_idx(self.reset_buf)
         elif self._domain_randomize:
             # Preserve the original per-step randomization seed sequence.
@@ -298,19 +305,15 @@ class _CWHBase(BaseEnv, ResidualActionMixin):
 
     def _step_core(self, actions):
         """Dynamics, reward and episode bookkeeping of one policy step."""
-        f_max_t = (self.f_max if torch.is_tensor(self.f_max)
-                   else torch.full((), float(self.f_max), device=actions.device,
-                                   dtype=COMPUTE_DTYPE))
-        raw = actions.to(COMPUTE_DTYPE)
-        thrust = (
-            torch.where(torch.isfinite(raw), raw, 0.0).clamp(-self.clip_actions, self.clip_actions)
-            * f_max_t.view(-1, 1)
-        )
+        raw = actions.double()
+        unit = torch.where(torch.isfinite(raw), raw, 0.0).clamp(-1, 1)
+        thrust = unit * (self.f_max[:, None] if torch.is_tensor(self.f_max) else self.f_max)
         self.action.copy_(thrust)
         active=~(self.terminated|self.truncated)
         dist_pre=self.p.norm(dim=-1)
         v2_pre=(self.v*self.v).sum(-1)
         self._integrate(thrust,active)
+        self.count += 1
         self._observe(active)
 
         dist=self.p.norm(dim=-1);speed=self.v.norm(dim=-1);f_norm=thrust.norm(dim=-1)
@@ -350,7 +353,7 @@ class _CWHBase(BaseEnv, ResidualActionMixin):
                      +self.gamma*f_norm/self.f_max)
             if self.keep_out is not None:
                 inside=dist<self.keep_out
-                reward=reward-self.keep_out_penalty*inside.to(COMPUTE_DTYPE)
+                reward=reward-self.keep_out_penalty*inside.to(torch.float64)
         violation=(self.fuel>=self.fuel0)|(dist>self.range_fail)
         if self.keep_out is not None:
             violation=violation|(dist<self.keep_out)
@@ -363,19 +366,22 @@ class _CWHBase(BaseEnv, ResidualActionMixin):
         # otherwise satisfy (dist, speed) and be counted as a success while
         # also flagging terminated; the violation now wins and the episode is
         # a keep-out failure (no terminal bonus, no completed_successes).
-        success=(dist<self.pos_goal)&(speed<self.vel_goal)&~violation
-        self.count+=1
+        near = dist < self.pos_goal
+        if self.capture_cos is not None:
+            axial = (self.p * self.port_dir).sum(-1)
+            violation |= near & ((axial <= 0) | (axial < dist * self.capture_cos))
+        success = near & (speed < self.vel_goal) & ~violation
         timeout=self.count>=self.max_steps
-        reward=reward+self.terminal_bonus*success.to(COMPUTE_DTYPE)
+        reward=reward+self.terminal_bonus*success.to(torch.float64)
         if self.reward_mode=='progress':
             # one-time terminal cost replaces the dense-mode per-step keep-out
             # penalty; since success requires a violation-free terminal state,
             # every violating trajectory (including keep-out penetration) pays it
-            reward=reward-self.viol_penalty*(violation&~success).to(COMPUTE_DTYPE)
+            reward=reward-self.viol_penalty*(violation&~success).to(torch.float64)
         self.reward.copy_(torch.where(active,reward,self.reward))
         self.complete|=success&active
         self.terminated|=violation&active
-        self.truncated|=(timeout|success)&active
+        self.truncated |= (timeout | success) & active & ~violation
 
         done = self.terminated | self.truncated
         # update buffers
@@ -388,9 +394,10 @@ class _CWHBase(BaseEnv, ResidualActionMixin):
         # snapshot for the step return: reset_idx below clears terminated/truncated
         term_out,trunc_out=self.terminated.clone(),self.truncated.clone()
 
+        self.completed_metrics["fuel_used_kg"] += torch.where(done, self.fuel, 0.0)
         time_outs = self.truncated&~self.terminated&~self.complete
         self._cache_terminal_observations()
-        success_rate = (done & self.complete).to(COMPUTE_DTYPE).sum() / done.sum().clamp_min(1)
+        success_rate = (done & self.complete).to(torch.float64).sum() / done.sum().clamp_min(1)
         return term_out, trunc_out, done, time_outs, success_rate
 
     def _apply_perturbation(self, name, scale):
@@ -398,7 +405,7 @@ class _CWHBase(BaseEnv, ResidualActionMixin):
         nom = self.controller_design[name]
         if name not in ("mass", "f_max", "isp"):
             raise KeyError(name)
-        val = nom * scale
+        val = nom * (scale.double() if torch.is_tensor(scale) else scale)
         cur = getattr(self, name)
         if torch.is_tensor(cur) and torch.is_tensor(val) and cur.shape == val.shape:
             cur.copy_(val)
@@ -499,7 +506,7 @@ class SpaceDockingEnv(_CWHBase):
     chaser_nose_offset  = 0.543
     collision_tol       = 0.05
     # conventional controller: CWH-LQR terminal approach with range shield and
-    # capture net (baselines.py; exact symplectic discretization of the plant)
+    # capture net (baselines.py; exact zero-order hold of the plant)
     conventional_controller=DockingCWHLQRBaseline
 
 

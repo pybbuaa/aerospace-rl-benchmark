@@ -10,7 +10,7 @@ corruption across sequential scene builds) and supports `--resume`:
   - `low_ent`  : lr=3e-4, utd=2, tau=0.005, init_alpha=0.05, ent_scale=0.75
   - `high_utd` : lr=3e-4, utd=4, tau=0.010, init_alpha=0.10, ent_scale=1.00
 
-Each arm is evaluated deterministically on held-out seed 1011. Results and
+Each arm is evaluated deterministically on development seed 733. Results and
 per-task winning presets are written incrementally to
 `results/flashsac_sweep/summary.json`.
 """
@@ -97,7 +97,7 @@ def main() -> None:
     parser.add_argument("--envs-atmo", type=int, default=128)
     parser.add_argument("--eval-envs", type=int, default=64)
     parser.add_argument("--seed", type=int, default=11)
-    parser.add_argument("--eval-seed", type=int, default=1011)
+    parser.add_argument("--eval-seed", type=int, default=733)
     parser.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--out", type=Path, default=_ROOT / "results" / "flashsac_sweep" / "summary.json")
     # Internal single-arm worker flags (used for subprocess isolation)
@@ -105,6 +105,9 @@ def main() -> None:
     parser.add_argument("--worker-arm", default=None)
     parser.add_argument("--worker-out", type=Path, default=None)
     args = parser.parse_args()
+    from scripts.protocol import EVAL_SEEDS
+    if args.eval_seed in EVAL_SEEDS or args.seed in EVAL_SEEDS:
+        parser.error("formal evaluation seeds are reserved for final scoring")
 
     if args.worker_task and args.worker_arm and args.worker_out:
         is_space = args.worker_task in SPACE_TASKS

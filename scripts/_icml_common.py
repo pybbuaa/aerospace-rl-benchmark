@@ -13,7 +13,7 @@ and E5 POMDP vs. MDP resource-observability ablation) must:
   3. Compute deterministic control-quality metrics (`success_rate`, `return_mean`,
      `violation_rate`, `action_smoothness_l2`, `saturation_fraction`, plus
      task-specific physical costs) under the frozen held-out seed set
-     `[1011, 1022, 1033, 1044, 1055]`.
+     `[5011, 5022, 5033, 5044, 5055]`.
 """
 
 from __future__ import annotations
@@ -67,8 +67,8 @@ def resolve_env_cls(task: str):
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 # Frozen formal 5-seed protocol (never mix train and eval seeds).
-FORMAL_TRAIN_SEEDS = [11, 22, 33, 44, 55]
-FORMAL_EVAL_SEEDS = [1011, 1022, 1033, 1044, 1055]
+from scripts.protocol import EVAL_SEEDS as FORMAL_EVAL_SEEDS
+from scripts.protocol import TRAIN_SEEDS as FORMAL_TRAIN_SEEDS
 
 ALL_10_TASKS = [
     "quadx",
@@ -125,7 +125,10 @@ def is_valid_eval_json(path: Path) -> bool:
         return False
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        return isinstance(data, dict) and "success_rate" in data
+        return (isinstance(data, dict) and data.get("complete") is not False
+                and math.isfinite(data["success_rate"]) and 0 <= data["success_rate"] <= 1
+                and data.get("episodes_finished", 1) == data.get("episodes_expected",
+                                                                    data.get("episodes_finished", 1)))
     except Exception:
         return False
 
@@ -176,6 +179,7 @@ def aggregate_per_seed(per_seed: list[dict[str, Any]]) -> dict[str, Any]:
             "return_std": 0.0,
             "violation_rate_mean": 0.0,
             "saturation_fraction_mean": 0.0,
+            "saturation_fraction_95_mean": 0.0,
             "action_smoothness_l2_mean": 0.0,
             "physical_metrics": {},
             "per_seed": [],
@@ -208,13 +212,14 @@ def aggregate_per_seed(per_seed: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "n_seeds": n,
         "success_rate_mean": round(float(sr.mean()), 6),
-        "success_rate_std": round(float(sr.std(ddof=0)), 6),
+        "success_rate_std": round(float(sr.std(ddof=int(sr.size > 1))), 6),
         "success_rate_min": round(float(sr.min()), 6),
         "success_rate_max": round(float(sr.max()), 6),
         "return_mean": round(float(ret.mean()), 6),
-        "return_std": round(float(ret.std(ddof=0)), 6),
+        "return_std": round(float(ret.std(ddof=int(ret.size > 1))), 6),
         "violation_rate_mean": round(float(viol.mean()), 6),
         "saturation_fraction_mean": round(float(sat.mean()), 6),
+        "saturation_fraction_95_mean": round(float(_arr("saturation_fraction_95").mean()), 6),
         "action_smoothness_l2_mean": round(float(smooth.mean()), 6),
         "physical_metrics": phys_agg,
         "per_seed": per_seed,
@@ -246,26 +251,17 @@ def build_summary_payload(
 def _extract_physical_metrics(task: str, env: Any, state: dict[str, Any]) -> dict[str, float]:
     """Extract task-specific physical cost metrics accumulated during evaluation."""
     out: dict[str, float] = {}
-    dt = float(getattr(env, "dt", 1.0 / float(getattr(env, "agent_hz", 40))))
-
-    if task in ("docking", "rendezvous") and hasattr(env, "fuel0") and hasattr(env, "fuel"):
-        fuel_used = (float(env.fuel0) - env.fuel).clamp_min(0.0)
-        out["fuel_used_kg"] = round(float(fuel_used.mean().item()), 4)
-    elif task == "rocket" and hasattr(env, "fuel_left"):
-        out["fuel_remaining_frac"] = round(float(env.fuel_left.mean().item()), 4)
+    counts = state["metric_counts"]
+    for key in ("fuel_used_kg", "fuel_remaining_frac", "visibility_fraction"):
+        if key in counts:
+            out[key] = counts[key] / env.num_envs
+    if "visible_fraction" in counts:
+        out["visibility_fraction"] = counts["visible_fraction"] / env.num_envs
+    if task == "satellite":
+        out["gimbal_rate_energy"] = float(state["rate_integral"].mean())
     elif task == "missile" and hasattr(env, "min_distance"):
         out["miss_distance_m"] = round(float(env.min_distance.mean().item()), 4)
-    elif task == "quadx_track" and hasattr(env, "visible_steps") and hasattr(env, "step_count"):
-        denom = env.step_count.clamp_min(1).to(torch.float32)
-        out["visibility_fraction"] = round(
-            float((env.visible_steps.to(torch.float32) / denom).mean().item()), 4
-        )
-    elif task == "satellite":
-        # Integral of squared gimbal rate commands ||delta_dot||_2^2 * dt.
-        out["gimbal_rate_energy"] = round(float(state.get("act_sq_integral", 0.0)), 4)
-
-    if state.get("ep_steps"):
-        out["mean_episode_seconds"] = round(float(np.mean(state["ep_steps"])) * dt, 3)
+    out["mean_episode_seconds"] = float(state["steps"].double().mean()) * env.control_dt
     return out
 
 
@@ -285,66 +281,62 @@ def evaluate_policy_telemetry(
       - `saturation_fraction`: fraction of active steps with max_i |a_{t,i}| >= 0.99
       - `physical_metrics`: task-specific physical costs (fuel, miss distance, etc.)
     """
+    # Auto-reset wrappers already reset their plant. Only an independent
+    # controller may need the callback.
+    if reset_fn is not None and reset_fn == getattr(env, "reset_idx", None):
+        reset_fn = None
     cohort = FirstEpisodes(env)
     obs = env.get_observations()
     n = int(env.num_envs)
     dev = torch.device(env.device)
-    dt = float(getattr(env, "dt", 1.0 / float(getattr(env, "agent_hz", 40))))
-    cap = int(max_steps or getattr(env, "max_episode_length", 1200) + 16)
-
-    prev_act: torch.Tensor | None = None
-    smooth_sum = 0.0
-    smooth_count = 0
-    sat_sum = 0.0
-    sat_count = 0
-    act_sq_integral = 0.0
-    alive = torch.ones(n, dtype=torch.bool, device=dev)
-    ep_ret = torch.zeros(n, dtype=torch.float32, device=dev)
-    ep_steps = torch.zeros(n, dtype=torch.int64, device=dev)
-    ep_viol = torch.zeros(n, dtype=torch.bool, device=dev)
-
+    cap = int(max_steps if max_steps is not None else env.max_episode_length + 16)
+    steps = torch.zeros(n, dtype=torch.long, device=dev)
+    violations = torch.zeros_like(cohort.seen)
+    invalid = torch.zeros_like(violations)
+    integral, smooth, sat99, sat95 = torch.zeros((4, n), dtype=torch.float64, device=dev)
+    previous = None
     with torch.no_grad():
-        for _ in range(cap):
-            if not bool(alive.any()):
-                break
-            actions = act_fn(obs).to(device=dev, dtype=torch.float32)
-            a_alive = actions[alive]
-            sat_sum += float((a_alive.abs().amax(dim=-1) >= 0.99).to(torch.float32).sum().item())
-            sat_count += int(alive.sum().item())
-            act_sq_integral += float((a_alive.square().sum(dim=-1) * dt).mean().item())
-            if prev_act is not None:
-                diff = (actions - prev_act)[alive].norm(dim=-1)
-                smooth_sum += float(diff.sum().item())
-                smooth_count += int(alive.sum().item())
-            prev_act = actions.clone()
-
-            obs, rew, term, trunc, _ = env.step(actions)
+        for t in range(cap):
+            active = ~cohort.seen
+            action = act_fn(obs).to(device=dev, dtype=torch.float32)
+            invalid |= active & ~action.isfinite().all(-1)
+            obs, reward, term, trunc, _ = env.step(action)
+            applied = getattr(env, "last_applied", None)
+            if applied is None:
+                applied = action.clamp(-1, 1)
+            invalid |= active & (~applied.isfinite().all(-1) | ~reward.isfinite())
+            peak = applied.abs().amax(-1)
+            sat99 += active & (peak >= 0.99)
+            sat95 += active & (peak >= 0.95)
+            if previous is not None:
+                smooth += torch.where(active, (applied - previous).norm(dim=-1), 0)
+            previous = applied.clone()
+            if task == "satellite":
+                rates = applied * env.action_scale
+                integral += torch.where(active, rates.square().sum(-1) * env.control_dt, 0)
+            steps += active
+            violations |= active & term
             cohort.update(env)
-            ep_ret = torch.where(alive, ep_ret + rew.to(torch.float32), ep_ret)
-            ep_steps = torch.where(alive, ep_steps + 1, ep_steps)
-            done = term | trunc
-            ep_viol = ep_viol | (alive & term)
-            alive = alive & ~done
-            if reset_fn is not None and bool(done.any()):
-                reset_fn(done)
+            if reset_fn is not None:
+                reset_fn(term | trunc)
+            if (t == 0 or (t + 1) % 32 == 0) and cohort.finished():
+                break
 
     rep = cohort.report()
-    eps_fin = max(int(rep.get("episodes_finished", 0)), 1)
-    sr = float(rep.get("successes", 0)) / eps_fin
-    phys = _extract_physical_metrics(
-        task,
-        env,
-        {
-            "act_sq_integral": act_sq_integral,
-            "ep_steps": ep_steps.detach().cpu().numpy().tolist(),
-        },
+    if invalid.any():
+        raise ValueError("non-finite first-episode action or reward")
+    if not rep["complete"]:
+        raise RuntimeError(f"incomplete first-episode cohort: {rep['episodes_finished']}/{n}")
+    physical = _extract_physical_metrics(
+        task, env, dict(rate_integral=integral, steps=steps, metric_counts=rep["metric_counts"])
     )
     return {
-        "success_rate": round(sr, 6),
-        "return_mean": round(float(ep_ret.mean().item()), 6),
-        "violation_rate": round(float(ep_viol.to(torch.float32).mean().item()), 6),
-        "action_smoothness_l2": round(smooth_sum / max(smooth_count, 1), 6),
-        "saturation_fraction": round(sat_sum / max(sat_count, 1), 6),
-        "episodes_finished": int(rep.get("episodes_finished", 0)),
-        "physical_metrics": phys,
+        "success_rate": rep["success_rate"],
+        "return_mean": rep["mean_episode_return"],
+        "violation_rate": float(violations.double().mean()),
+        "action_smoothness_l2": float(smooth.sum() / (steps - 1).sum().clamp_min(1)),
+        "saturation_fraction": float(sat99.sum() / steps.sum()),
+        "saturation_fraction_95": float(sat95.sum() / steps.sum()),
+        "episodes_finished": n,
+        "physical_metrics": physical,
     }

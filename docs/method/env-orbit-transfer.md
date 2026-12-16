@@ -40,7 +40,7 @@ $$\dot r = v, \qquad \dot v = -\frac{\mu}{\lVert r \rVert^{3}}\, r + \frac{f_{\m
 
 with $g_0 = 9.80665\ \mathrm{m/s^2}$. Note the mass drain is proportional to
 the $\ell_1$ norm of the command: every axis fired simultaneously draws
-propellant. The 7-dim state $[r, v, m]$ is integrated with classical RK4 at
+propellant. Mass decreases analytically at constant flow in each interval. Position and velocity use float64 RK4 at
 $h = 10\ \mathrm{s}$ over 30 substeps per $300\ \mathrm{s}$ control step (the
 reference integrates the same ODE with Orekit's adaptive Dormand-Prince
 8(5,3); the fixed-step per-revolution phase error stays far below the reward
@@ -121,7 +121,7 @@ through only ${\sim}12$ episode boundaries per PPO update and does not train.
   replica is active and unviolated, the episode ends as `truncated` and the
   terminal $R$ is recorded.
 - **Success.** Task-level success is the reference objective evaluated at the
-  final orbit: `complete = grant ∧ (R > 0)`. (The reference reports
+  final orbit: `complete = grant ∧ (R > 10^{-6})`. (The reference reports
   `is_success = True` at any done, which is vacuous under timeout-only
   termination; here `completed_successes` counts episodes with positive
   terminal reward.)

@@ -44,7 +44,7 @@ class RocketIntegrationTests(unittest.TestCase):
             # Default domain randomization does not touch dry mass, so the
             # total must be exactly nominal dry mass + residual propellant.
             torch.testing.assert_close(
-                masses.to(torch.float64), 25600.0 + propellant, rtol=1e-3, atol=0.2
+                masses.to(torch.float64), 25600.0 + propellant.double(), rtol=1e-3, atol=0.2
             )
             fuel_before = env.plant.fuel.clone()
             env.reset_idx(torch.tensor([True, False], device=env.device))

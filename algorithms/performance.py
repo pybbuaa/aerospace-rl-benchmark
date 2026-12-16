@@ -82,6 +82,7 @@ class TensorGraph:
     def __init__(self, fn, *, guard=lambda: (), allow_grad=False):
         self.fn = fn
         self.guard = guard
+        self.calls = self.captures = self.replays = 0
         self.signature = None
         self.graph = None
         self.warmups = 0
@@ -90,6 +91,7 @@ class TensorGraph:
 
     @torch.compiler.disable
     def __call__(self, *args):
+        self.calls += 1
         if (torch.is_grad_enabled() and not self.allow_grad) or not all(x.is_cuda for x in args):
             return self.fn(*args)
         if torch.cuda.is_current_stream_capturing():
@@ -124,10 +126,12 @@ class TensorGraph:
                 with torch.cuda.graph(self.graph, stream=self.stream):
                     with torch.inference_mode(inference):
                         self.outputs = self.fn(*self.inputs)
+            self.captures += 1
             # Capture records kernels; replay performs this call's state update.
         for dst, src in zip(self.inputs, args):
             dst.copy_(src)
         self.graph.replay()
+        self.replays += 1
         return self.outputs
 
 
@@ -856,15 +860,6 @@ def _finish_environment(env, selected, compile_step, compile_aerodynamics):
         plant.surfaces.step = torch.compile(plant.surfaces.step, fullgraph=True,
                                              options={"triton.cudagraphs": False})
         selected.append("fused_aerodynamics")
-    # Whole-step fusion changes cancellation in FP32 CWH rewards. Preserve
-    # their eager rounding; the integrator and PPO/GAE still use CUDA graphs.
-    if (compile_step and getattr(env, "vehicle", None) in ("docking", "rendezvous")
-            and env.p.dtype == torch.float64
-            and not env.residual and "fused_cwh_step" not in selected):
-        env._integrate = torch.compiler.disable(env._integrate)
-        env.reset_idx = torch.compiler.disable(env.reset_idx)
-        env.step = torch.compile(env.step, fullgraph=False, options={"triton.cudagraphs": False})
-        selected.append("fused_cwh_step")
     env._cuda_performance_paths = tuple(selected)
     return selected
 
@@ -908,15 +903,15 @@ def enable_environment(env, *, compile_step=True, compile_aerodynamics=True):
     if plant is None:
         names = ("q", "omega", "gimbal", "gimbal_rate", "dt", "substeps", "inertia", "rotor_h_dyn",
                  "rotor_axes_ref", "g_cross_r0", "gimbal_axes", "r", "v", "m", "f_max", "isp", "g0",
-                 "mu", "p", "mass", "n", "fuel")
-        segments = _segment_graphs_enabled() and not env.residual
+                 "mu", "p", "mass", "n", "fuel", "_transition")
         integrate = env._integrate
         if _fusion_enabled():
             _fuse_tensor_task_math(env)
             integrate = env._integrate
             selected.append("fused_task_math")
-        # Segment graphs record the integrator with the rest of the step.
-        env._integrate = integrate if segments else TensorGraph(integrate, guard=_guard(env, names))
+        # Reset counters and telemetry are rebound outside the integrator.
+        # Capturing those owners continually invalidates a whole-step graph.
+        env._integrate = TensorGraph(integrate, guard=_guard(env, names))
         # Keep parameter addresses stable when per-episode DR updates their values.
         apply = env._apply_perturbation
         def stable_perturbation(name, scale):
@@ -927,15 +922,7 @@ def enable_environment(env, *, compile_step=True, compile_aerodynamics=True):
                 old.copy_(new)
                 setattr(env, name, old)
         env._apply_perturbation = stable_perturbation
-        env._skip_empty_resets = not env.residual
         selected.append("graphed_integrator")
-        if segments:
-            names = [n for n in ("_step_core", "_reset_replicas")
-                     if callable(getattr(env, n, None))]
-            for name in names:
-                setattr(env, name, SegmentGraph(getattr(env, name), env, name=name))
-            if names:
-                selected.append("graphed_step_segments")
     else:
         # For coincident authored/internal origins, the quaternion write does
         # not need the intermediate position FK. It performs the final FK.

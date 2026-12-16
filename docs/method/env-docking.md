@@ -11,8 +11,7 @@ circular 400 km low-Earth orbit, must close to within 1 m with terminal
 relative speed below 0.1 m/s, without exceeding a 200 m range limit or a
 2 kg propellant budget. Relative motion follows the
 Clohessy–Wiltshire–Hill (CWH) linearized equations in the target's
-local-vertical/local-horizontal (LVLH) frame, integrated by a symplectic
-Euler scheme at a fixed 1 s step; the environment is fully tensorized, with
+local-vertical/local-horizontal (LVLH) frame, propagated by exact zero-order hold at a fixed 1 s step; the environment is fully tensorized, with
 all replicas advancing on one device and no external physics engine.
 
 ## 2. Notation
@@ -40,24 +39,16 @@ The CWH equations (Clohessy & Wiltshire, 1960) with thrust forcing are
 \end{align}
 Writing $G=\mathrm{diag}(3n^{2},0,-n^{2})$ and
 $H=\big[\begin{smallmatrix}0&2n&0\\-2n&0&0\\0&0&0\end{smallmatrix}\big]$, the
-acceleration is $\dot v = Gp + Hv + F/m$. The integrator is the reference
-paper's symplectic Euler scheme (Algorithm 1), velocity updated first:
-\begin{align}
-v_{t+1} &= v_t + \Delta t\,(G p_t + H v_t + F_t/m), \tag{2a}\\
-p_{t+1} &= p_t + \Delta t\,v_{t+1}. \tag{2b}
-\end{align}
-Equivalently, one step of the stacked state $s=(p,v)$ is the linear map
+acceleration is $\dot v = Gp + Hv + F/m$. Let $s=(p,v)$ and $u=F/m$. With thrust held constant during a policy interval, the float64 state advances using the matrix exponential.
 \begin{equation}
-\begin{bmatrix}p_{t+1}\\ v_{t+1}\end{bmatrix}
-=
-\underbrace{\begin{bmatrix}I+\Delta t^{2}G & \Delta t\,(I+\Delta t\,H)\\
-\Delta t\,G & I+\Delta t\,H\end{bmatrix}}_{A_d}
-\begin{bmatrix}p_t\\ v_t\end{bmatrix}
-+
-\underbrace{\frac{1}{m}\begin{bmatrix}\Delta t^{2}I\\ \Delta t\,I\end{bmatrix}}_{B_d}F_t ,
-\tag{3}
+A=\begin{bmatrix}0&I\\G&H\end{bmatrix},\quad B=\begin{bmatrix}0\\I\end{bmatrix},
+\quad \begin{bmatrix}A_d&B_d\\0&I\end{bmatrix}=
+\exp\left(\Delta t\begin{bmatrix}A&B\\0&0\end{bmatrix}\right). \tag{2}
 \end{equation}
-with $\Delta t=1$ s. Propellant consumption is tracked in real time and
+\begin{equation}
+s_{t+1}=A_d s_t+B_d u_t. \tag{3}
+\end{equation}
+The policy interval is $\Delta t=1$ s. Propellant consumption is tracked in real time and
 accumulated into the per-replica fuel counter $f_t$,
 \begin{equation}
 \Delta f_t = \frac{\lVert F_t\rVert\,\Delta t}{I_{sp}\,g_0},
