@@ -1,0 +1,30 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>E5 交会训练监控</title>
+<style>body{background:#0c1927;color:#edf5ff;font:16px/1.6 "Microsoft YaHei",sans-serif;max-width:1080px;margin:5vh auto;padding:0 4%}h1{font-size:32px;margin:8px 0}small,p{color:#abbfd3}main{display:grid;grid-template-columns:repeat(auto-fit,minmax(286px,1fr));gap:16px}article{border:1px solid #34516c;border-radius:12px;background:#11283b;padding:18px}b{color:#62e4c4}progress{width:100%;accent-color:#58dbbc}pre{white-space:pre-wrap;font-size:13px;color:#aac6db}.red{color:#ff926c}h3{margin:6px 0}svg{width:100%;height:52px}</style>
+<small>AEROSPACE RL　/　E5　·　DEVELOPMENT</small><h1>交会任务　BC → PPO 实时监控</h1>
+<p id="clock"></p><main id="cards"></main><p>横轴为 PPO 更新轮次，折线为各组独立缩放的价值损失。T0 为标称模型，T1 为参数随机化。每组 256 个首回合，油耗为成功样本均值。超过 90 秒无更新会标记，请核对训练日志。</p>
+<script>
+const keys=['slow','fine','pinned'].flatMap(l=>[11,22,33].map(s=>l+'/'+s))
+async function refresh(){
+ window.runs=[]
+ await Promise.all(keys.map(key=>new Promise(resolve=>{
+ let script=document.createElement('script')
+ script.onload=script.onerror=()=>{script.remove();resolve()}
+ script.src='iterations/'+key+'/progress.js?t='+Date.now()
+ document.body.appendChild(script)
+ })))
+ let cards=document.getElementById('cards'); cards.replaceChildren()
+ let now=Date.now(); document.getElementById('clock').textContent='本地刷新 '+new Date().toLocaleTimeString()+'　每 2 秒更新　·　已完成 '+runs.filter(x=>x.phase==='done').length+' / '+runs.length+' 个已启动作业'
+ for(let r of runs.sort((a,b)=>b.rate-a.rate||a.seed-b.seed)){
+ let item=document.createElement('article'),age=Math.round(now/1000-r.time),bad=r.phase==='failed'||(age>90&&r.phase!=='done')
+ let values=r.history.map(v=>v.value??Object.values(v)[0]), m=Math.max(1e-12,...values)
+ let stages={BC:'专家采集与拟合',PPO:'在线更新',done:'已完成',failed:'失败'}
+ item.innerHTML='<b>'+r.label+' · LR '+r.rate+'　·　种子 '+r.seed+'</b><h3 class="'+(bad?'red':'')+'">'+(stages[r.phase]||r.phase)+(bad?'　请检查':'')+'</h3><progress max=16 value="'+r.update+'"></progress><small>'+r.update+' / 16　'+new Date(r.time*1000).toLocaleTimeString()+'</small><svg viewBox="0 0 270 52"><polyline fill="none" stroke="#62e4c4" stroke-width="2" points="'+values.map((v,i)=>[18*i,49-44*v/m].join(',')).join(' ')+'"/></svg>'
+ let pre=document.createElement('pre')
+ pre.textContent=r.error||Object.entries(r.loss||{}).map(([k,v])=>k+' '+v.toPrecision(4)).join('  '); item.appendChild(pre)
+ for(let [k,v] of Object.entries(r.scores)){let p=document.createElement('div');p.textContent=k+' 成功 '+v.wins+'/'+v.n+'　违规 '+v.violations+'　'+(v.fuel?.toFixed(3)??'—')+' kg';item.appendChild(p)}
+ cards.appendChild(item)
+ }
+ setTimeout(refresh,2000)
+}
+refresh()
+</script></html>
