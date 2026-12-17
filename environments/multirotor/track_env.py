@@ -332,7 +332,6 @@ class QuadXTrackEnv(BaseEnv, ResidualActionMixin):
         self.ep_dropout = zeros(num_envs)
         self.ep_max_dropout = zeros(num_envs)
         self.ep_ref_err = zeros(num_envs)
-        self.ep_visible_steps = zeros(num_envs)
         self.ep_path = zeros(num_envs)
         self.ep_fov_loss = zeros(num_envs)
         self.ep_range_loss = zeros(num_envs)
@@ -461,8 +460,7 @@ class QuadXTrackEnv(BaseEnv, ResidualActionMixin):
 
     def _build_observation(self, mask, rel_meas, vis):
         p, q, v, w = self.plant.state()
-        wb = inverse_rotate(q, w)
-        vb = inverse_rotate(q, v)
+        wb, vb = inverse_rotate(q[:, None], torch.stack((w, v), dim=1)).unbind(1)
         observation = torch.cat(
             (
                 wb,
@@ -533,7 +531,7 @@ class QuadXTrackEnv(BaseEnv, ResidualActionMixin):
                 visible_fraction=self.ep_visible / self.count.clamp_min(1),
                 lost_seconds=self.ep_invisible * self.dt,
                 max_dropout_seconds=self.ep_max_dropout,
-                track_error=self.ep_ref_err / self.ep_visible_steps.clamp_min(1),
+                track_error=self.ep_ref_err / self.ep_visible.clamp_min(1),
                 flight_distance=self.ep_path,
                 collisions=self.collision,
                 out_of_bounds=self.out_of_bounds,
@@ -635,7 +633,7 @@ class QuadXTrackEnv(BaseEnv, ResidualActionMixin):
         self.ep_dropout.copy_(
             torch.where(
                 alive,
-                torch.where(vis_eff, torch.zeros_like(self.ep_dropout), self.ep_dropout + self.dt),
+                torch.where(vis_eff, 0.0, self.ep_dropout + self.dt),
                 self.ep_dropout,
             )
         )
@@ -646,8 +644,7 @@ class QuadXTrackEnv(BaseEnv, ResidualActionMixin):
                 self.ep_max_dropout,
             )
         )
-        self.ep_ref_err += torch.where(vis_eff, ref_err, torch.zeros_like(ref_err))
-        self.ep_visible_steps += vis_eff.to(COMPUTE_DTYPE)
+        self.ep_ref_err += torch.where(vis_eff, ref_err, 0.0)
         self.ep_path += torch.where(
             self._active0, v.norm(dim=-1) * self.dt, torch.zeros_like(self.ep_path)
         )
@@ -660,13 +657,8 @@ class QuadXTrackEnv(BaseEnv, ResidualActionMixin):
         self.complete |= timeout & (vis_frac >= SUCCESS_VISIBLE_FRACTION)
 
         done = self.terminated | self.truncated
-        self.rew_buf.copy_(self.reward)
-        self.episode_length_buf += 1
-        self.returns += self.reward
-        self.completed_returns += torch.where(done, self.returns, 0.0)
-        self.completed_episodes += done.to(torch.long)
-        self.completed_successes += (done & self.complete).to(torch.long)
-        term_out, trunc_out = self.terminated.clone(), self.truncated.clone()
+        self._account_step(done, self.complete)
+        term_out, trunc_out = self.terminated, self.truncated
 
         # Visibility over the fixed mission window is a terminal objective.
         time_outs = torch.zeros_like(done)
@@ -802,7 +794,6 @@ class QuadXTrackEnv(BaseEnv, ResidualActionMixin):
         self.ep_dropout.masked_fill_(mask, 0.0)
         self.ep_max_dropout.masked_fill_(mask, 0.0)
         self.ep_ref_err.masked_fill_(mask, 0.0)
-        self.ep_visible_steps.masked_fill_(mask, 0.0)
         self.ep_path.masked_fill_(mask, 0.0)
         self.ep_fov_loss.masked_fill_(mask, 0.0)
         self.ep_range_loss.masked_fill_(mask, 0.0)

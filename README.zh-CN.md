@@ -31,6 +31,8 @@
 
 所有任务遵循相同的 `step` / `reset` / 缓冲区约定，在同一奖励与成功判据下各配一个经典 GNC 基线；物理、接触、奖励、重置与随机数均为带掩码的张量核。回合结束判断等主机决策仍可能触发 CPU/GPU 同步；加速路径通过缓存与分段 CUDA Graph 减少重复调度。
 
+[九个环境的优化与验收](docs/environment-validation.md) · [E4 / E5 实验与实时监控](docs/E45.zh-CN.md)
+
 ## 快速开始
 
 ```bash
@@ -146,7 +148,7 @@ python scripts/eval.py rocket --performance --out results/cuda_rocket
 [method/README.zh-CN.md](docs/method/README.zh-CN.md)。
 
 基线成功率及其评测条件见
-[baselines.zh-CN.md](docs/baselines.zh-CN.md)。数值按任务、按控制器分别报告，不构成跨任务排名。火箭 v1 数值为瞬时成功率，与 v2 的稳定停留判据不可比。
+[baselines.zh-CN.md](docs/baselines.zh-CN.md)。数值按任务、按控制器分别报告，不构成跨任务排名。历史 v1 瞬时成功率应单独报告。当前两个版本均要求连续稳定接触 2 秒，各自采用不同的物理阈值。
 
 ## 仓库结构
 

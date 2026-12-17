@@ -364,15 +364,16 @@ class SatelliteAttitudeEnv(BaseEnv, ResidualActionMixin):
         # q_err = current^-1 * target, as the 3-vector log map.
         return quat_log(quat_mul(quat_conj(self.q),self.target_quat))
 
-    def _manipulability(self):
+    def _manipulability(self, axes=None):
         """(m_norm, m_raw): singularity metric sqrt(det(J J^T)) with J columns
         h*(g_i x r_i); m_norm is rotor-speed invariant and bounded in [0, ~1.55],
         used for both the reward penalty and the observation (the raw metric
         spans 10 orders of magnitude [1e-4, 1.5e6], which affine obs
         normalization collapses into an indistinguishable near-singular band)."""
-        n=self.num_envs
-        r=self._rotor_axes(self.gimbal)
-        gr=torch.linalg.cross(self.gimbal_axes.expand(n,-1,-1),r,dim=-1)*self.rotor_h
+        if axes is None:
+            r = self._rotor_axes(self.gimbal)
+            axes = torch.linalg.cross(self.gimbal_axes.expand_as(r), r, dim=-1)
+        gr = axes * self.rotor_h
         jjt=gr.transpose(1,2)@gr
         raw=torch.sqrt(torch.linalg.det(jjt).clamp_min(0.)+1e-8)
         return raw/self.rotor_h**3,raw
@@ -422,7 +423,7 @@ class SatelliteAttitudeEnv(BaseEnv, ResidualActionMixin):
         # damped system J J^T + I is positive definite).
         alloc=(J.transpose(1,2)@torch.linalg.solve_ex(J@J.transpose(1,2)+I3,quat_err.unsqueeze(-1),
                                                       check_errors=False)[0]).squeeze(-1)
-        m_norm,_=self._manipulability()
+        m_norm, _ = self._manipulability(gr)
         obs=torch.cat((self.q,quat_err,self.omega,self.gimbal.sin(),self.gimbal.cos(),
                        self.gimbal_rate,m_norm[:,None],alloc),-1)
         if self._observation is None:self._observation=obs.clone()
@@ -438,21 +439,18 @@ class SatelliteAttitudeEnv(BaseEnv, ResidualActionMixin):
     def step(self, actions):
         """Advance one policy step (see ``_step_core`` for the dynamics and reward).
 
-        The tensor work up to the done decision runs in ``_step_core``, which
-        updates persistent buffers in place, so an execution backend may replay
-        it as one CUDA graph; the reset and logging decisions stay here.
+        The CUDA fast path captures the integrator. Reset and logging stay eager.
         """
         self._validate_actions(actions)
         actions = self._residual_input(actions)
-        term_out, trunc_out, done, time_outs, success_rate = self._step_core(actions)
-        # Fresh tensors per step, as before: callers may keep them.
-        term_out, trunc_out = term_out.clone(), trunc_out.clone()
-        self.reset_buf = done = done.clone()
-        self.extras["time_outs"] = time_outs.clone()
+        term_out, trunc_out, done, time_outs = self._step_core(actions)
+        # _step_core already snapshots the flags before reset.
+        self.reset_buf = done
+        self.extras["time_outs"] = time_outs
         self.extras["terminal_observations"] = self._terminal_obs_td
         done_any = bool(done.any())
         if done_any:
-            self.extras["episode"] = {"success_rate": success_rate.clone()}
+            self.extras["episode"] = {"success_rate": (self.complete & done).sum(dtype=torch.float64) / done.sum()}
         else:
             self.extras.pop("episode", None)
 
@@ -474,7 +472,7 @@ class SatelliteAttitudeEnv(BaseEnv, ResidualActionMixin):
         quat_err=self._observe(active)
         att_err=quat_err.norm(dim=-1)
         omega_norm=self.omega.norm(dim=-1)
-        m_norm,_=self._manipulability()
+        m_norm = self._observation[:, 10 + 3*self.num_gimbals]
         # telescoping gated brake-distance potential (Phi_prev - Phi), evaluated
         # on pre-reset states: far from the target this is the proven error-progress
         # signal; inside the gate it additionally rewards braking (|omega| shrinking)
@@ -512,12 +510,7 @@ class SatelliteAttitudeEnv(BaseEnv, ResidualActionMixin):
         self.truncated|=(timeout|success)&active
 
         done = self.terminated | self.truncated
-        self.rew_buf.copy_(self.reward)
-        self.episode_length_buf+=1
-        self.returns+=self.reward
-        self.completed_returns+=torch.where(done,self.returns,0.)
-        self.completed_episodes+=done.to(torch.long)
-        self.completed_successes+=(done&self.complete).to(torch.long)
+        self._account_step(done, self.complete)
         # snapshot for the step return: reset_idx below clears terminated/truncated
         term_out,trunc_out=self.terminated.clone(),self.truncated.clone()
 
@@ -526,8 +519,7 @@ class SatelliteAttitudeEnv(BaseEnv, ResidualActionMixin):
         # otherwise overwrite _observation with the post-reset initial state and
         # hand downstream bootstrapping the wrong transition target.
         self._cache_terminal_observations()
-        success_rate = (done & self.complete).to(COMPUTE_DTYPE).sum() / done.sum().clamp_min(1)
-        return term_out, trunc_out, done, time_outs, success_rate
+        return term_out, trunc_out, done, time_outs
 
     def _apply_perturbation(self, name, scale):
         """Scale inertia or rotor_h_dyn; called by the DR helper."""
@@ -575,14 +567,15 @@ class SatelliteAttitudeEnv(BaseEnv, ResidualActionMixin):
         self.q.copy_(torch.where(mask[:,None],qn,self.q))
         self.omega.copy_(torch.where(mask[:,None],wn,self.omega))
         self.gimbal.copy_(torch.where(mask[:,None],thn,self.gimbal))
-        self._prev_phi.copy_(torch.where(mask,self._potential(
-            self._attitude_error().norm(dim=-1),self._manipulability()[0]),self._prev_phi))
         self.gimbal_rate.masked_fill_(mask[:,None],0)
         self.count.masked_fill_(mask,0)
         self.terminated.masked_fill_(mask,False);self.truncated.masked_fill_(mask,False)
         self.complete.masked_fill_(mask,False)
         self.action.masked_fill_(mask[:,None],0)
-        self._observe(mask)
+        error = self._observe(mask)
+        m_norm = self._observation[:, 10 + 3*self.num_gimbals]
+        phi = self._potential(error.norm(dim=-1), m_norm)
+        self._prev_phi.copy_(torch.where(mask, phi, self._prev_phi))
         self.episode_length_buf.masked_fill_(mask,0)
         self.returns.masked_fill_(mask,0)
         self._residual_reset(mask)

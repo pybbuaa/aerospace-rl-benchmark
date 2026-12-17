@@ -46,6 +46,7 @@ def measure(task, n, mode, repeats):
             task=task, n=n, mode=mode, paths=paths, steps=steps, ms=times,
             median_ms=median, transitions_s=round(1000 * n / median),
             episodes=int(env.completed_episodes.sum()), graph=counters,
+            capture_failure=getattr(graph, "capture_failure", None),
             setup_and_warmup_s=cold, peak_bytes=torch.cuda.max_memory_allocated() if cuda else None,
         )), flush=True)
         return env.obs_buf.cpu().clone()

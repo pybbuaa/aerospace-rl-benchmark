@@ -79,10 +79,12 @@ def _native_capture(stream, retained, solver=None):
 
 
 class TensorGraph:
-    def __init__(self, fn, *, guard=lambda: (), allow_grad=False):
+    def __init__(self, fn, *, guard=lambda: (), allow_grad=False, integrator=False):
         self.fn = fn
         self.guard = guard
         self.calls = self.captures = self.replays = 0
+        self.integrator = integrator
+        self.capture_failure = None
         self.signature = None
         self.graph = None
         self.warmups = 0
@@ -92,6 +94,8 @@ class TensorGraph:
     @torch.compiler.disable
     def __call__(self, *args):
         self.calls += 1
+        if self.capture_failure is not None:
+            return self.fn(*args)
         if (torch.is_grad_enabled() and not self.allow_grad) or not all(x.is_cuda for x in args):
             return self.fn(*args)
         if torch.cuda.is_current_stream_capturing():
@@ -121,11 +125,24 @@ class TensorGraph:
             inference = torch.is_inference_mode_enabled()
             # Graph/RNG bookkeeping must remain normal tensors when an env
             # graph (inference mode) and a backward graph share one generator.
-            with torch.inference_mode(False):
-                self.graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(self.graph, stream=self.stream):
-                    with torch.inference_mode(inference):
-                        self.outputs = self.fn(*self.inputs)
+            try:
+                with torch.inference_mode(False):
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph, stream=self.stream):
+                        with torch.inference_mode(inference):
+                            self.outputs = self.fn(*self.inputs)
+            except RuntimeError as exc:
+                # Only the tensor-only integrator has no host side effects.
+                # A failed recording has not replayed any state updates.
+                if not self.integrator or "capture" not in str(exc).lower() or "cuda" not in str(exc).lower():
+                    raise
+                import warnings
+
+                self.capture_failure = str(exc).splitlines()[0]
+                warnings.warn(f"Integrator capture failed, continuing eagerly: {self.capture_failure}",
+                              RuntimeWarning, stacklevel=2)
+                return self.fn(*args)
+            self.graph = graph
             self.captures += 1
             # Capture records kernels; replay performs this call's state update.
         for dst, src in zip(self.inputs, args):
@@ -911,7 +928,7 @@ def enable_environment(env, *, compile_step=True, compile_aerodynamics=True):
             selected.append("fused_task_math")
         # Reset counters and telemetry are rebound outside the integrator.
         # Capturing those owners continually invalidates a whole-step graph.
-        env._integrate = TensorGraph(integrate, guard=_guard(env, names))
+        env._integrate = TensorGraph(integrate, guard=_guard(env, names), integrator=True)
         # Keep parameter addresses stable when per-episode DR updates their values.
         apply = env._apply_perturbation
         def stable_perturbation(name, scale):

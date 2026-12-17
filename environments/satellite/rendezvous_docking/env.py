@@ -272,22 +272,19 @@ class _CWHBase(BaseEnv, ResidualActionMixin):
     def step(self, actions):
         """Advance one policy step (see ``_step_core`` for the dynamics and reward).
 
-        The tensor work up to the done decision runs in ``_step_core``, which
-        updates persistent buffers in place, so an execution backend may replay
-        it as one CUDA graph; the reset and logging decisions stay here.
+        The CUDA fast path captures the integrator. Reset and logging stay eager.
         """
         self._validate_actions(actions)
         actions = self._residual_input(actions)
-        term_out, trunc_out, done, time_outs, success_rate = self._step_core(actions)
-        # Fresh tensors per step, as before: callers may keep them.
-        term_out, trunc_out = term_out.clone(), trunc_out.clone()
-        self.reset_buf = done = done.clone()
-        self.extras["time_outs"] = time_outs.clone()
+        term_out, trunc_out, done, time_outs = self._step_core(actions)
+        # _step_core already snapshots the flags before reset.
+        self.reset_buf = done
+        self.extras["time_outs"] = time_outs
         self.extras["terminal_observations"] = self._terminal_obs_td
         done_any = bool(done.any())
         if done_any:
             self.extras["episode"] = {
-                "success_rate": success_rate.clone(),
+                "success_rate": (self.complete & done).sum(dtype=torch.float64) / done.sum(),
                 "init_range_hi": torch.tensor(
                     self.init_range[1], device=self.device, dtype=torch.float64
                 ),
@@ -310,8 +307,9 @@ class _CWHBase(BaseEnv, ResidualActionMixin):
         thrust = unit * (self.f_max[:, None] if torch.is_tensor(self.f_max) else self.f_max)
         self.action.copy_(thrust)
         active=~(self.terminated|self.truncated)
-        dist_pre=self.p.norm(dim=-1)
-        v2_pre=(self.v*self.v).sum(-1)
+        if self.reward_mode == "progress":
+            dist_pre = self.p.norm(dim=-1)
+            v2_pre = (self.v*self.v).sum(-1)
         self._integrate(thrust,active)
         self.count += 1
         self._observe(active)
@@ -327,7 +325,7 @@ class _CWHBase(BaseEnv, ResidualActionMixin):
         # far side. If this task declares no geometry, hull_collision is False.
         hull_collision = False
         if self._solid:
-            p_hat = self.p / self.p.norm(dim=-1, keepdim=True).clamp_min(1e-9)
+            p_hat = self.p / dist[:, None].clamp_min(1e-9)
             nose = self.p - self._nose * p_hat  # docking face leads the centre
 
             def _in_hull(q):
@@ -385,20 +383,14 @@ class _CWHBase(BaseEnv, ResidualActionMixin):
 
         done = self.terminated | self.truncated
         # update buffers
-        self.rew_buf.copy_(self.reward)
-        self.episode_length_buf+=1
-        self.returns+=self.reward
-        self.completed_returns+=torch.where(done,self.returns,0.)
-        self.completed_episodes+=done.to(torch.long)
-        self.completed_successes+=(done&self.complete).to(torch.long)
+        self._account_step(done, self.complete)
         # snapshot for the step return: reset_idx below clears terminated/truncated
         term_out,trunc_out=self.terminated.clone(),self.truncated.clone()
 
         self.completed_metrics["fuel_used_kg"] += torch.where(done, self.fuel, 0.0)
         time_outs = self.truncated&~self.terminated&~self.complete
         self._cache_terminal_observations()
-        success_rate = (done & self.complete).to(torch.float64).sum() / done.sum().clamp_min(1)
-        return term_out, trunc_out, done, time_outs, success_rate
+        return term_out, trunc_out, done, time_outs
 
     def _apply_perturbation(self, name, scale):
         """Scale mass, f_max or isp; called by the DR helper."""

@@ -621,8 +621,7 @@ class RocketLandingEnv(BaseEnv, ResidualActionMixin):
         # applies the ignition>0.5 rule per physics step (240 Hz, reignitable)
         # and the throttle -> [0.39, 1.0] min/max thrust remap (boosters.py
         # L231-233). No extra env-level reshaping.
-        command = physical.clone()
-        self.action.copy_(command)
+        self.action.copy_(physical)
         if self._wind is not None:
             _p0, _, _v0, _ = self.plant.state()
             self.plant.wind.copy_(
@@ -645,8 +644,7 @@ class RocketLandingEnv(BaseEnv, ResidualActionMixin):
         """One control step; returns the post-step (p, rpy, v, wb) for the reward."""
         active = ~(self.terminated | self.truncated)
         p0, q0, v0, w0 = self.plant.state()
-        vb0 = inverse_rotate(q0, v0)
-        wb0 = inverse_rotate(q0, w0)
+        vb0, wb0 = inverse_rotate(q0[:, None], torch.stack((v0, w0), dim=1)).unbind(1)
         self.plant.clear_contacts()
         self.plant.controller(self.action, active)
         for _ in range(self.plant.physics_per_control):
@@ -703,9 +701,7 @@ class RocketLandingEnv(BaseEnv, ResidualActionMixin):
         term = fatal | bounds
         # success does NOT truncate: the rocket keeps earning the settled
         # contact stream until the time limit below
-        trunc = torch.zeros_like(fatal)
         self.terminated |= term & active
-        self.truncated |= trunc & active
         self.collision |= collision & active
         self.out_of_bounds |= bounds & active
         return p, rpy, v, wb
@@ -760,14 +756,9 @@ class RocketLandingEnv(BaseEnv, ResidualActionMixin):
 
         done = self.terminated | self.truncated
         # update buffers
-        self.rew_buf.copy_(self.reward)
-        self.episode_length_buf += 1
-        self.returns += self.reward
-        self.completed_returns += torch.where(done, self.returns, 0.0)
-        self.completed_episodes += done.to(torch.long)
         metrics = self.landing_metrics.values(self.complete, self.terminated)
         primary = metrics["ever_stable_2s"]
-        self.completed_successes += (done & primary).to(torch.long)
+        self._account_step(done, primary)
         for key, value in metrics.items():
             self.completed_metrics[key] += (done & value).to(COMPUTE_DTYPE)
         landed = done & self.touch_flag
@@ -782,9 +773,9 @@ class RocketLandingEnv(BaseEnv, ResidualActionMixin):
         for k, buf in self.reward_components.items():
             self.completed_metrics[f"rew_{k}"] += torch.where(done, buf, 0.0)
         # snapshot for the step return: reset_idx below clears terminated/truncated
-        term_out, trunc_out = self.terminated.clone(), self.truncated.clone()
+        term_out, trunc_out = self.terminated, self.truncated
 
-        time_outs = self.truncated & ~self.terminated & ~self.complete
+        time_outs = self.truncated & ~self.terminated & ~primary
         self._cache_terminal_observations()
         return term_out, trunc_out, done, time_outs, primary, landed, nonfatal_touch
 
@@ -815,12 +806,10 @@ class RocketLandingEnv(BaseEnv, ResidualActionMixin):
         """Refresh the internal observation buffer from plant state and pad contact."""
         p, q, v, w = self.plant.state()
         rpy = euler(q)
-        wb = inverse_rotate(q, w)
-        vb = inverse_rotate(q, v)
-        attitude = torch.cat(
-            (wb, q[:, 1:], q[:, :1], vb, p, self.action, self.plant.auxiliary()), -1
+        wb, vb = inverse_rotate(q[:, None], torch.stack((w, v), dim=1)).unbind(1)
+        observation = torch.cat(
+            (wb, q[:, 1:], q[:, :1], vb, p, self.action, self.plant.auxiliary(), self.obs_pad[:, None]), -1
         )
-        observation = torch.cat((attitude, self.obs_pad[:, None]), -1)
         if self._observation is None:
             self._observation = observation.clone()
         else:

@@ -31,11 +31,10 @@ import math
 import torch
 from tensordict import TensorDict
 from environments.common.plant import TensorPlant
-from environments.common.dynamics import COMPUTE_DTYPE, euler, inverse_rotate
+from environments.common.dynamics import COMPUTE_DTYPE, euler
 from algorithms.baselines.baselines import FixedwingAutopilotBaseline
 from environments.common.residual import ResidualActionMixin
-from environments.common.base_env import BaseEnv
-from environments.common.waypoints import record_waypoint_events, waypoint_stats
+from environments.common.waypoints import WaypointEnv
 from environments.common.domain_randomization import (
     realistic_ranges,
     apply_static_perturbation,
@@ -70,7 +69,7 @@ WAYPOINT_MAX_RADIUS = 65.0
 WAYPOINT_MIN_ALTITUDE = 20.0
 
 
-class FixedwingWaypointsEnv(BaseEnv, ResidualActionMixin):
+class FixedwingWaypointsEnv(WaypointEnv, ResidualActionMixin):
     """Fixed-wing waypoint-following RL environment.
 
     Task objective: reach a sequence of 4 waypoints sampled in a 20-65 m radius
@@ -199,6 +198,7 @@ class FixedwingWaypointsEnv(BaseEnv, ResidualActionMixin):
         self.complete = self.terminated.clone()
         self.fatal_collision = self.terminated.clone()
         self.targets = torch.zeros((num_envs, 4, 3), device=self.device, dtype=COMPUTE_DTYPE)
+        self._slots_arange = torch.arange(4, device=self.device)
         self.target_index = torch.zeros(num_envs, device=self.device, dtype=torch.long)
         self.leg_suffix = torch.zeros((num_envs, 5), device=self.device, dtype=COMPUTE_DTYPE)
         self.old_distance = torch.full(
@@ -287,62 +287,11 @@ class FixedwingWaypointsEnv(BaseEnv, ResidualActionMixin):
         raw = raw.clamp(-self.clip_actions, self.clip_actions)
         return self.action_low + (raw + 1) * 0.5 * (self.action_high - self.action_low)
 
-    def _potential(self):
-        """Phi = -(distance to current target + remaining path legs); 0 when complete."""
-        p = self.plant.state()[0]  # cached: no extra Genesis getter per step
-        slots = torch.arange(4, device=self.device)[None] + self.target_index[:, None]
-        valid = slots < 4
-        indices = slots.clamp_max(3)
-        targets = self.targets.gather(1, indices[:, :, None].expand(-1, -1, 3))
-        d = (targets[:, 0] - p).norm(dim=-1) * valid[:, 0].to(COMPUTE_DTYPE)
-        return -(d + self.leg_suffix.gather(1, self.target_index[:, None]).squeeze(1))
-
-    def step(self, actions):
-        """Advance one policy step through inner control steps.
-
-        Scale actions, run the plant controller and physics substeps for each
-        inner step, detect collisions, waypoint captures and bounds violations,
-        accumulate the telescoping potential-based reward, and return
-        (observations, reward, terminated, truncated, extras).
-
-        The tensor work is split at the host decisions (pause-restore and
-        reset) into segments that update persistent buffers in place, so an
-        execution backend may replay each segment as one CUDA graph.
-        """
-        self._validate_actions(actions)
-        actions = self._residual_input(actions)
-        self._step_begin(actions)
-        for i in range(self.inner_steps):
-            # Constant for the whole control step: one sync here lets every
-            # substep skip the no-op pause-restore write-back. Every replica is
-            # active when a step starts (each step ends by resetting all done
-            # replicas), so the first control step needs no sync.
-            restore = i > 0 and not bool((~(self.terminated | self.truncated)).all())
-            self._control_step(restore)
-        term_out, trunc_out, done, time_outs = self._step_end()
-        # Fresh tensors per step, as before: callers may keep them.
-        term_out, trunc_out = term_out.clone(), trunc_out.clone()
-        self.reset_buf = done.clone()
-        self.extras["time_outs"] = time_outs.clone()
-        self.extras["terminal_observations"] = self._terminal_obs_td
-        # single host sync per agent step (done == reset_buf; the same bool
-        # gates both the episode extras and the reset path)
-        done_any = bool(self.reset_buf.any())
-        if done_any:
-            self.extras["episode"] = dict(
-                zip(EPISODE_KEYS, (x.clone() for x in self._episode_stats(self.reset_buf)))
-            )
-            # reset_idx ends with plant.warmup(), which advances the GLOBAL
-            # scene with all external wrenches masked to zero. Calling it on an
-            # empty done-mask injected pure-ballistic substeps into every agent
-            # step (2026-10-20 fix); warmup early-exits on empty masks and the
-            # pause-restore in physics_step is unconditional, so an empty reset
-            # is safe and the gate reuses the already-synced done_any for cost.
-            self.reset_idx(self.reset_buf, nonempty=True)
-        else:
-            self.extras.pop("episode", None)
-        self._update_observation()
-        return self.get_observations(), self.rew_buf, term_out, trunc_out, self.extras
+    episode_keys = EPISODE_KEYS
+    capture_radius = CAPTURE_RADIUS
+    reach_bonus = REACH_BONUS
+    crash_penalty = CRASH_PENALTY
+    bounds_radius = 100.0
 
     def _step_begin(self, actions):
         """Map the action onto the plant and open the step's accumulators."""
@@ -360,88 +309,6 @@ class FixedwingWaypointsEnv(BaseEnv, ResidualActionMixin):
         self.count += 1
         self._crash.zero_()
         self._reach_count.zero_()
-
-    def _control_step(self, restore):
-        """One control step: mixer, physics substeps, observation, events."""
-        active = ~(self.terminated | self.truncated)
-        self.plant.clear_contacts()
-        self.plant.controller(self._command, active)
-        for _ in range(self.plant.physics_per_control):
-            self.plant.physics_step(self._command, active, restore=restore)
-        p, _, v, wb, vb = self._observe(active)
-        record_waypoint_events(self, active, p.norm(dim=-1) > 100, CAPTURE_RADIUS, 4)
-
-    def _step_end(self):
-        """Time limit, reward and episode bookkeeping; returns step outputs."""
-        # the time limit is applied AFTER the full control step (all physics
-        # substeps) so the final control step is not cut short; accidents and
-        # waypoint completion still terminate inside the substep loop above
-        active = ~(self.terminated | self.truncated)
-        self.truncated |= (self.count >= self.max_steps) & active
-        # potential-based telescoping reward: progress + reach bonus - crash penalty
-        self.reward.copy_(
-            self._potential()
-            - self._old_potential
-            + REACH_BONUS * self._reach_count
-            - CRASH_PENALTY * self._crash.to(COMPUTE_DTYPE)
-        )
-        done = self.terminated | self.truncated
-        # update buffers
-        self.rew_buf.copy_(self.reward)
-        self.episode_length_buf += 1
-        self.returns += self.reward
-        self.completed_returns += torch.where(done, self.returns, 0.0)
-        self.completed_episodes += done.to(torch.long)
-        self.completed_successes += (done & self.complete).to(torch.long)
-        # snapshot for the step return: reset_idx below clears terminated/truncated
-        term_out, trunc_out = self.terminated.clone(), self.truncated.clone()
-        time_outs = self.truncated & ~self.terminated & ~self.complete
-        self._cache_terminal_observations()
-        return term_out, trunc_out, done, time_outs
-
-    def _episode_stats(self, done):
-        return waypoint_stats(self, done)
-
-    def get_observations(self):
-        """Return the current observation packed in a TensorDict under 'policy'."""
-        return self._observations_from_buf()
-
-    def _observe(self, mask):
-        """Refresh the internal observation buffer from plant state and waypoints."""
-        p, q, v, w = self.plant.state()
-        vwb = inverse_rotate(q[:, None, :], torch.stack((v, w), dim=1))
-        vb, wb = vwb[:, 0], vwb[:, 1]
-        slots = torch.arange(4, device=self.device)[None] + self.target_index[:, None]
-        valid = slots < 4
-        indices = slots.clamp_max(3)
-        targets = self.targets.gather(1, indices[:, :, None].expand(-1, -1, 3))
-        delta = (
-            inverse_rotate(q[:, None, :].expand(-1, 4, -1), targets - p[:, None, :])
-            * valid[:, :, None]
-        )
-        distance = delta[:, 0].norm(dim=-1)
-        self.old_distance.copy_(torch.where(mask, self.new_distance, self.old_distance))
-        self.new_distance.copy_(torch.where(mask, distance, self.new_distance))
-        attitude = torch.cat(
-            (wb, q[:, 1:], q[:, :1], vb, p, self.action, self.plant.auxiliary()), -1
-        )
-        observation = torch.cat((attitude, delta.flatten(1), valid.to(COMPUTE_DTYPE)), -1)
-        if self._observation is None:
-            self._observation = observation.clone()
-        else:
-            self._observation.copy_(torch.where(mask[:, None], observation, self._observation))
-        return p, None, v, wb, vb  # rpy unused by this env's step
-
-    def _update_observation(self):
-        """Copy the float64 internal observation into the float32 obs_buf used downstream."""
-        if self.obs_buf is None:
-            self.obs_buf = torch.zeros(
-                self._observation.shape, device=self.device, dtype=torch.float32
-            )
-        self.obs_buf.copy_(self._observation)
-        if self._sensor is not None:
-            active = ~(self.terminated | self.truncated)
-            self.obs_buf.copy_(self._sensor.apply(self.obs_buf, active))
 
     def _apply_perturbation(self, name, scale):
         if name == "thrust":

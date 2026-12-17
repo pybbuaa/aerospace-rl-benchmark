@@ -310,24 +310,23 @@ class LowThrustTransferEnv(BaseEnv, ResidualActionMixin):
     def step(self, actions):
         """Advance one policy step (see ``_step_core`` for the dynamics and reward).
 
-        The tensor work up to the done decision runs in ``_step_core``, which
-        updates persistent buffers in place, so an execution backend may replay
-        it as one CUDA graph; the reset and logging decisions stay here.
+        The CUDA fast path captures the integrator. Reset and logging stay eager.
         """
         self._validate_actions(actions)
         actions = self._residual_input(actions)
         term_out, trunc_out, done, time_outs, *episode = self._step_core(actions)
-        # Fresh tensors per step, as before: callers may keep them.
-        term_out, trunc_out = term_out.clone(), trunc_out.clone()
-        self.reset_buf = done = done.clone()
-        self.extras["time_outs"] = time_outs.clone()
+        # _step_core already snapshots the flags before reset.
+        self.reset_buf = done
+        self.extras["time_outs"] = time_outs
         self.extras["terminal_observations"] = self._terminal_obs_td
         done_any = bool(done.any())
         if done_any:
+            n_done = done.sum()
+            episode = [(done & self.complete).to(STATE_DTYPE), *episode]
             self.extras["episode"] = dict(
                 zip(
                     ("success_rate", "perigee_raise_km", "apo_drift_km", "propellant_kg"),
-                    (x.clone() for x in episode),
+                    (x.sum() / n_done for x in episode),
                 )
             )
         else:
@@ -377,15 +376,9 @@ class LowThrustTransferEnv(BaseEnv, ResidualActionMixin):
 
         done = self.terminated | self.truncated
         # update buffers
-        self.rew_buf.copy_(self.reward)
-        self.episode_length_buf += 1
-        self.returns += self.reward
-        self.completed_returns += torch.where(done, self.returns, 0.0)
-        self.completed_episodes += done.to(torch.long)
-        self.completed_successes += (done & self.complete).to(torch.long)
+        self._account_step(done, self.complete)
         # snapshot for the step return: reset_idx below clears terminated/truncated
         term_out, trunc_out = self.terminated.clone(), self.truncated.clone()
-        n_done = done.sum().clamp_min(1)
         drp_km = torch.where(done, (rp - self.rp0) * 1e-3, 0.0)
         dra_km = torch.where(done, (ra - self.ra0).abs() * 1e-3, 0.0)
         dm_kg = torch.where(done, self.mass0 - self.m, 0.0)
@@ -399,13 +392,7 @@ class LowThrustTransferEnv(BaseEnv, ResidualActionMixin):
         # parity with the other environments).
         time_outs = torch.zeros_like(self.truncated)
         self._cache_terminal_observations()
-        episode = (
-            (done & self.complete).to(STATE_DTYPE).sum() / n_done,
-            drp_km.sum() / n_done,
-            dra_km.sum() / n_done,
-            dm_kg.sum() / n_done,
-        )
-        return term_out, trunc_out, done, time_outs, *episode
+        return term_out, trunc_out, done, time_outs, drp_km, dra_km, dm_kg
 
     def _apply_perturbation(self, name, scale):
         """Scale f_max, isp or mass0; called by the DR helper."""

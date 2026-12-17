@@ -37,7 +37,7 @@ Omitting the task filter selects nine tasks, giving 135 training runs. The phase
 |---|---|
 | Three waypoint tasks | Collision or exit takes precedence over waypoint credit. Fixed-wing terminal observations honor the sensor delay. Aerodynamics still need independent flight data. |
 | Tracking | Visibility over a fixed mission window. Geometric visibility cannot establish detector accuracy. |
-| Landing | Full-scale v1 uses pd_landing. Do not pool its instantaneous criterion with the v2 dwell criterion. Asset inertia needs independent review. |
+| Landing | Full-scale v1 uses pd_landing. Both versions score two consecutive seconds of stable contact with different thresholds. Asset inertia needs independent review. |
 | Docking and rendezvous | Exact zero-order hold in the linear circular-orbit model. Optional resources add two features. Setting capture_half_angle_deg on docking appends three port-axis components and enforces an approach cone at capture. The angle is a user assumption. Translation alone cannot validate mechanical docking. |
 | Attitude | RK4 with ten substeps per decision, shared stage geometry and 11+4N observations. Check inertial angular momentum and quaternion norm. Squared commanded rates are a proxy for effort. |
 | Transfer | Double-precision two-body dynamics, analytic mass flow and terminal score above 1e-6. Validate coast drift and independent-axis mass loss. Higher-order gravity and environmental perturbations are outside this model. |

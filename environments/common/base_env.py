@@ -54,6 +54,15 @@ class BaseEnv:
     def get_observations(self):
         raise NotImplementedError
 
+    def _account_step(self, done, success):
+        """Accumulate each replica before auto-reset. Success is task-specific."""
+        self.rew_buf.copy_(self.reward)
+        self.episode_length_buf += 1
+        self.returns += self.reward
+        self.completed_returns += torch.where(done, self.returns, 0.0)
+        self.completed_episodes += done
+        self.completed_successes += done & success
+
     def _observations_from_buf(self):
         """Zero-copy ``'policy'`` TensorDict over ``obs_buf``.
 

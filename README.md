@@ -37,6 +37,8 @@ reward, reset and RNG as masked tensor kernels. Host decisions such as
 episode-completion checks can still trigger CPU/GPU synchronization; the accelerated path reduces repeated dispatch through caching
 and segmented CUDA graphs.
 
+[Nine-environment validation](docs/environment-validation.md) · [E4 / E5 experiments and live monitoring](docs/E45.zh-CN.md)
+
 ## Quick start
 
 ```bash
@@ -163,8 +165,7 @@ Full dynamics, episode lengths, observation layouts and reward decompositions:
 
 Baseline success rates and their evaluation conditions are in
 [baselines.md](docs/baselines.md). Numbers are per task and per
-controller; they are not a cross-task ranking. The rocket v1 figures are
-instantaneous rates and are not comparable to the v2 settled criterion.
+controller; they are not a cross-task ranking. Keep historical instantaneous rocket v1 figures separate. Both current versions require two seconds of stable contact with different thresholds.
 
 ## Repository layout
 
